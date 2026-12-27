@@ -40,6 +40,9 @@ def parse_wav(path: str) -> dict:
         body = blob[pos + 8:pos + 8 + size]
         if fourcc == b"fmt " and len(body) >= 16:
             fmt = struct.unpack_from("<HHIIHH", body, 0)
+            # WAVE_FORMAT_EXTENSIBLE（多数 24/32 位 WAV）：真实格式在子类型里
+            if fmt[0] == 0xFFFE and len(body) >= 26:
+                fmt = (struct.unpack_from("<H", body, 24)[0],) + fmt[1:]
         elif fourcc == b"data":
             data = body
         elif fourcc == b"smpl" and len(body) >= 36:
@@ -69,11 +72,11 @@ def parse_wav(path: str) -> dict:
     if fmt is None or data is None:
         raise ValueError(tr("wav_no_data"))
     audio_format, channels, sample_rate, _br, _ba, bits = fmt
-    channels = max(1, min(2, channels))
+    channels = max(1, channels)
     samples = _decode_pcm(data, audio_format, bits)
-    if channels == 2:
-        left = samples[0::2]
-        right = samples[1::2]
+    if channels >= 2:    # 多声道只取前两路
+        left = samples[0::channels]
+        right = samples[1::channels]
         n = min(len(left), len(right))
         channel_data = [left[:n], right[:n]]
     else:
@@ -175,11 +178,21 @@ def export_sample_wav(sf, index: int, out_path: str) -> str:
     return out_path
 
 
-def export_samples_batch(sf, indices, out_dir: str) -> list:
+def export_samples_batch(sf, indices, out_dir: str, progress=None,
+                         cancel=None) -> list:
+    """批量导出采样。progress(done, total, 文件名)；cancel() 为 True
+    时在采样之间中止并抛 InterruptedError（已写出的保留）。"""
     os.makedirs(out_dir, exist_ok=True)
     written = []
-    for index in indices:
+    indices = list(indices)
+    for n, index in enumerate(indices):
+        if cancel is not None and cancel():
+            raise InterruptedError("cancelled")
+        if progress is not None:
+            progress(n, len(indices), sample_filename(sf, index))
         path = os.path.join(out_dir, sample_filename(sf, index))
         export_sample_wav(sf, index, path)
         written.append(path)
+    if progress is not None:
+        progress(len(indices), len(indices), "")
     return written

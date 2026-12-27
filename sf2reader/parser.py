@@ -55,7 +55,29 @@ class SoundFont:
     """一个已打开的 SF2。presets/instruments/samples 为可编辑模型；
     采样音频通过 mmap 按需读取。"""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str = None, progress=None, cancel=None):
+        """path 为空时创建内存中的空白音色库（见 blank()）。
+        progress(fraction 0..1) 解析进度回调；cancel() 返回 True 时
+        抛 InterruptedError 中止解析（大库后台打开用）。"""
+        self._progress = progress
+        self._cancel = cancel
+        if not path:
+            self.path = ""
+            self.file_size = 0
+            self.info = {}
+            self.info_chunks = []
+            self.presets = []
+            self.instruments = []
+            self.samples = []
+            self.warnings = []
+            self._smpl_offset = None
+            self._smpl_size = 0
+            self._sm24_offset = None
+            self._sm24_size = 0
+            self._fh = None
+            self._mm = None
+            self.new_sample_data = {}
+            return
         self.path = os.path.abspath(path)
         self.file_size = os.path.getsize(path)
         self.info: dict = {}
@@ -73,9 +95,42 @@ class SoundFont:
         self.new_sample_data: dict = {}  # 导入的新采样 index -> array('h')
         self._parse()
 
+    @classmethod
+    def blank(cls, name: str = "Untitled") -> "SoundFont":
+        """内存中的空白音色库：无预设/乐器/采样，导入 WAV 后另存为 .sf2。"""
+        sf = cls(None)
+        sf.info = {"ifil": "2.01", "INAM": name, "ISFT": "SF2 Reader"}
+        sf.info_chunks = [
+            (b"ifil", struct.pack("<HH", 2, 1)),
+            (b"INAM", name.encode("utf-8") + b"\x00"),
+            (b"ISFT", b"SF2 Reader\x00"),
+        ]
+        return sf
+
+    @property
+    def is_blank(self) -> bool:
+        """尚未保存到磁盘的新建库（无路径）。"""
+        return not self.path
+
+    def _report(self, fraction: float) -> None:
+        if self._cancel is not None and self._cancel():
+            raise InterruptedError("cancelled")
+        if self._progress is not None:
+            self._progress(max(0.0, min(1.0, fraction)))
+
     # ---------- 基础 ----------
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
+
+    def reopen(self, path: str) -> None:
+        """改为从 path（刚保存出的文件）读取采样数据，之后的保存也以它为目标。
+        内存里的模型与撤销历史保持不变。"""
+        self.close()
+        fresh = SoundFont(path)
+        self._progress = self._cancel = None
+        for attr in ("path", "file_size", "_smpl_offset", "_smpl_size",
+                     "_sm24_offset", "_sm24_size", "_fh", "_mm"):
+            setattr(self, attr, getattr(fresh, attr))
 
     def close(self) -> None:
         if self._mm is not None:
@@ -138,6 +193,8 @@ class SoundFont:
             else:
                 self.warn(tr("warn_non_list", chunk=repr(fourcc)))
             pos = data_start + size + (size & 1)  # 块按偶数字节对齐
+            if self.file_size:
+                self._report(0.7 * min(pos, self.file_size) / self.file_size)
 
         if self._smpl_offset is None:
             self.warn(tr("warn_no_sdta"))
@@ -276,6 +333,8 @@ class SoundFont:
         for i, instrument in enumerate(self.instruments):
             instrument.zones = self._build_zones(
                 ibag, igen, imod, inst_bags[i], inst_bags[i + 1], tr("label_instrument", name=instrument.name))
+            if i % 64 == 0 and self.instruments:
+                self._report(0.7 + 0.15 * i / len(self.instruments))
 
         # 预设（最后一条 EOP 不计入）
         preset_bags = []
@@ -295,6 +354,9 @@ class SoundFont:
         for i, preset in enumerate(self.presets):
             preset.zones = self._build_zones(
                 pbag, pgen, pmod, preset_bags[i], preset_bags[i + 1], tr("label_preset", name=preset.name))
+            if i % 64 == 0 and self.presets:
+                self._report(0.85 + 0.15 * i / len(self.presets))
+        self._report(1.0)
 
         # 引用完整性检查（只警告）
         for p in self.presets:
@@ -318,16 +380,55 @@ class SoundFont:
             p_lo, p_hi = zone.key_range
             if not (0 <= g.amount < len(self.instruments)):
                 continue
-            for iz in self.instruments[g.amount].zones:
+            zones = self.instruments[g.amount].zones
+            # 全局区域（首个、无采样）的键位范围是其余区域的默认值
+            default = (0, 127)
+            if zones and zones[0].gen(GEN_SAMPLE_ID) is None:
+                default = zones[0].key_range
+            for iz in zones:
                 if iz.gen(GEN_SAMPLE_ID) is None:
                     continue
-                i_lo, i_hi = iz.key_range
+                i_lo, i_hi = (iz.key_range if iz.gen(GEN_KEY_RANGE) is not None
+                              else default)
                 lo, hi = max(p_lo, i_lo), min(p_hi, i_hi)
                 if lo <= hi:
                     lo_all, hi_all = min(lo_all, lo), max(hi_all, hi)
         if hi_all < 0:
             return (0, 127)
         return (lo_all, hi_all)
+
+    def preset_key_ranges(self, presets) -> dict:
+        """批量算键位范围 {preset.uid: (lo, hi)}：乐器区域范围只算一次，
+        大库刷新列表时比逐个 preset_key_range 快得多。"""
+        inst_ranges = {}
+        for idx, instrument in enumerate(self.instruments):
+            zones = instrument.zones
+            default = (0, 127)
+            if zones and zones[0].gen(GEN_SAMPLE_ID) is None:
+                default = zones[0].key_range
+            ranges = []
+            for iz in zones:
+                if iz.gen(GEN_SAMPLE_ID) is None:
+                    continue
+                ranges.append(iz.key_range
+                              if iz.gen(GEN_KEY_RANGE) is not None else default)
+            inst_ranges[idx] = ranges
+        out = {}
+        for preset in presets:
+            lo_all, hi_all = 128, -1
+            for zone in preset.zones:
+                g = zone.gen(GEN_INSTRUMENT)
+                if g is None or g.amount not in inst_ranges:
+                    continue
+                p_lo, p_hi = zone.key_range
+                for i_lo, i_hi in inst_ranges[g.amount]:
+                    lo, hi = max(p_lo, i_lo), min(p_hi, i_hi)
+                    if lo <= hi:
+                        lo_all, hi_all = min(lo_all, lo), max(hi_all, hi)
+                if lo_all == 0 and hi_all == 127:
+                    break
+            out[preset.uid] = (0, 127) if hi_all < 0 else (lo_all, hi_all)
+        return out
 
     def preset_instrument_names(self, preset: Preset) -> list:
         names = []
@@ -359,16 +460,24 @@ class SoundFont:
         data.frombytes(bytes(raw))
         return data
 
-    def copy_smpl_to(self, out_fh) -> None:
-        """把 smpl 原始数据流式拷贝到文件对象（回写时用，不整块载入）。"""
+    def copy_smpl_to(self, out_fh, progress=None, cancel=None) -> None:
+        """把 smpl 原始数据流式拷贝到文件对象（回写时用，不整块载入）。
+        progress(done_bytes, total_bytes)；cancel() 为 True 时抛
+        InterruptedError（此时只写了临时文件，原文件未动）。"""
         if self._smpl_offset is None:
             return
         pos, remaining = self._smpl_offset, self._smpl_size
+        done = 0
         while remaining > 0:
+            if cancel is not None and cancel():
+                raise InterruptedError("cancelled")
             chunk = min(remaining, 1 << 20)
             out_fh.write(self._mm[pos:pos + chunk])
             pos += chunk
             remaining -= chunk
+            done += chunk
+            if progress is not None:
+                progress(done, self._smpl_size)
 
     def appended_smpl_bytes(self) -> bytes:
         """导入的新采样在原 smpl 之后的数据（含 46 点零填充间隔）。"""
@@ -379,10 +488,12 @@ class SoundFont:
         for index, data in self.new_sample_data.items():
             if index < len(self.samples):
                 end = max(end, self.samples[index].end + 46)
+        if end <= base:
+            return b""
         buf = bytearray((end - base) * 2)
         for index, data in self.new_sample_data.items():
-            if index >= len(self.samples):
-                continue
+            if index >= len(self.samples) or self.samples[index].start < base:
+                continue    # 已经在文件里了（保存过）
             sh = self.samples[index]
             raw = array("h", data)
             if struct.pack("=h", 1) != struct.pack("<h", 1):
@@ -391,11 +502,13 @@ class SoundFont:
             buf[offset:offset + len(raw) * 2] = raw.tobytes()
         return bytes(buf)
 
-    def copy_sm24_to(self, out_fh) -> bool:
+    def copy_sm24_to(self, out_fh, cancel=None) -> bool:
         if self._sm24_offset is None:
             return False
         pos, remaining = self._sm24_offset, self._sm24_size
         while remaining > 0:
+            if cancel is not None and cancel():
+                raise InterruptedError("cancelled")
             chunk = min(remaining, 1 << 20)
             out_fh.write(self._mm[pos:pos + chunk])
             pos += chunk
@@ -407,5 +520,5 @@ class SoundFont:
         return self._sm24_offset is not None
 
 
-def open_soundfont(path: str) -> SoundFont:
-    return SoundFont(path)
+def open_soundfont(path: str, progress=None, cancel=None) -> SoundFont:
+    return SoundFont(path, progress=progress, cancel=cancel)

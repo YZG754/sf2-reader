@@ -62,7 +62,7 @@ def export_file(sf: SoundFont, out_path: str) -> str:
 
 
 def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
-                 recursive: bool = True) -> dict:
+                 recursive: bool = True, progress=None, cancel=None) -> dict:
     """扫描文件夹（含子文件夹）里所有 .sf2，每个出一份导出文件，
     另出一份汇总表。读不出的文件在汇总里写明原因，不中断整批。
     返回 {"ok": [...], "failed": [...], "summary": 路径}。"""
@@ -83,7 +83,13 @@ def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
     ok, failed = [], []
     summary_rows = []
     used_names = set()
-    for path in found:
+    cancelled = False
+    for index, path in enumerate(found):
+        if cancel is not None and cancel():
+            cancelled = True
+            break
+        if progress is not None:
+            progress(index, len(found), os.path.basename(path))
         rel = os.path.relpath(path, input_dir)
         try:
             sf = SoundFont(path)
@@ -133,4 +139,7 @@ def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
                 fh.write("\t".join(str(r[k]) for k in
                                      ("file", "status", "presets", "instruments",
                                       "samples", "output", "warnings")) + "\n")
-    return {"ok": ok, "failed": failed, "summary": summary_path}
+    if progress is not None:
+        progress(len(ok) + len(failed), len(found), "")
+    return {"ok": ok, "failed": failed, "summary": summary_path,
+            "cancelled": cancelled}

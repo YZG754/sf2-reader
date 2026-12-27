@@ -5,7 +5,7 @@ from .export import batch_export, export_file, export_text, preset_rows
 from .edit import EditSession
 from .writer import make_backup, save_soundfont
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 __all__ = [
     "SoundFont", "open_soundfont", "batch_export", "export_file",
     "export_text", "preset_rows", "EditSession", "save_soundfont",

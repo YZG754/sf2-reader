@@ -1,7 +1,7 @@
 """SF2 数据模型与生成器（generator）常量。纯 Python，无 GUI 依赖。"""
 from __future__ import annotations
 
-import copy
+import itertools
 
 from .i18n import tr
 from dataclasses import dataclass, field
@@ -78,6 +78,8 @@ GEN_NAMES = {
     56: "音阶调谐", 57: "独占组", 58: "根音覆盖",
 }
 
+_uid = itertools.count(1)
+
 RANGE_GENS = {GEN_KEY_RANGE, GEN_VEL_RANGE}
 
 
@@ -102,12 +104,13 @@ class Generator:
             lo, hi = hi, lo
         return cls(oper, lo | (hi << 8))
 
-    def describe(self) -> str:
-        key = f"gen_{self.oper}"
-        name = tr(key) if key != tr(key) else tr("gen_unknown", n=self.oper)
-        if self.oper in RANGE_GENS:
-            return f"{name}: {self.lo}–{self.hi}"
-        return f"{name}: {self.amount}"
+    def describe(self, sf=None) -> str:
+        """人类单位描述；给了 sf 时乐器/采样引用显示名称。"""
+        from .units import describe_generator
+        return describe_generator(self.oper, self.amount, sf)
+
+    def clone(self) -> "Generator":
+        return Generator(self.oper, self.amount)
 
 
 @dataclass
@@ -125,10 +128,23 @@ class Zone:
         g = self.gen(oper)
         return g.amount if g is not None else default
 
+    def _insert(self, g: "Generator") -> None:
+        """按规范顺序插入：键位范围最前、力度范围其次，
+        乐器/采样 ID 必须是区域里的最后一个（其后的参数会被播放器忽略）。"""
+        gens = self.generators
+        if g.oper == GEN_KEY_RANGE:
+            gens.insert(0, g)
+        elif g.oper == GEN_VEL_RANGE:
+            gens.insert(1 if gens and gens[0].oper == GEN_KEY_RANGE else 0, g)
+        else:
+            end = next((i for i, x in enumerate(gens)
+                        if x.oper in (GEN_INSTRUMENT, GEN_SAMPLE_ID)), len(gens))
+            gens.insert(end, g)
+
     def set_gen(self, oper: int, amount: int) -> None:
         g = self.gen(oper)
         if g is None:
-            self.generators.append(Generator(oper, int(amount)))
+            self._insert(Generator(oper, int(amount)))
         else:
             g.amount = int(amount)
 
@@ -136,7 +152,7 @@ class Zone:
         g = Generator.make_range(oper, lo, hi)
         old = self.gen(oper)
         if old is None:
-            self.generators.append(g)
+            self._insert(g)
         else:
             old.amount = g.amount
 
@@ -154,7 +170,8 @@ class Zone:
         return (g.lo, g.hi) if g is not None else (0, 127)
 
     def clone(self) -> "Zone":
-        return copy.deepcopy(self)
+        return Zone(generators=[g.clone() for g in self.generators],
+                    modulators=list(self.modulators))
 
 
 @dataclass
@@ -166,6 +183,8 @@ class Preset:
     library: int = 0
     genre: int = 0
     morphology: int = 0
+    # 运行期身份：撤销快照（深拷贝）后仍能认出同一个预设
+    uid: int = field(default_factory=lambda: next(_uid), compare=False, repr=False)
 
     def instrument_indices(self) -> list:
         out = []
@@ -174,6 +193,14 @@ class Preset:
             if g is not None and g.amount not in out:
                 out.append(g.amount)
         return out
+
+    def clone(self) -> "Preset":
+        new = Preset(name=self.name, bank=self.bank, patch=self.patch,
+                     zones=[z.clone() for z in self.zones],
+                     library=self.library, genre=self.genre,
+                     morphology=self.morphology)
+        new.uid = self.uid     # 身份跨快照保持不变
+        return new
 
 
 @dataclass
@@ -188,6 +215,10 @@ class Instrument:
             if g is not None and g.amount not in out:
                 out.append(g.amount)
         return out
+
+    def clone(self) -> "Instrument":
+        return Instrument(name=self.name,
+                          zones=[z.clone() for z in self.zones])
 
 
 @dataclass
@@ -210,3 +241,12 @@ class SampleHeader:
     @property
     def is_rom(self) -> bool:
         return bool(self.sample_type & 0x8000)
+
+    def clone(self) -> "SampleHeader":
+        return SampleHeader(
+            name=self.name, start=self.start, end=self.end,
+            start_loop=self.start_loop, end_loop=self.end_loop,
+            sample_rate=self.sample_rate,
+            original_pitch=self.original_pitch,
+            pitch_correction=self.pitch_correction,
+            sample_link=self.sample_link, sample_type=self.sample_type)

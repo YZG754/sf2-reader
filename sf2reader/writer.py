@@ -3,12 +3,15 @@ sdta 音频数据从原文件流式拷贝，不整块载入内存。
 """
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import struct
 import tempfile
+from datetime import datetime
 
-from .model import Generator
+BACKUP_KEEP = 5     # 时间戳备份保留份数（另加永不覆盖的原始 .bak）
+
 from .parser import SoundFont, encode_name
 
 
@@ -92,10 +95,48 @@ def _build_info(sf: SoundFont) -> bytes:
     return _list_chunk(b"INFO", body)
 
 
-def save_soundfont(sf: SoundFont, out_path: str, backup: bool = False) -> str:
-    """把 sf 保存到 out_path。backup=True 且目标已存在时先备份为 .bak。
-    先写临时文件再原子替换，避免写一半损坏原文件。返回实际写入路径。"""
+def make_backup(path: str, keep: int = BACKUP_KEEP, now=None):
+    """覆盖保存前的备份：
+    - 第一次：原文件存为 path + ".bak"，之后永不覆盖（最初的原件可找回）。
+    - 之后每次：path + ".bak-YYYYMMDD-HHMMSS" 时间戳备份，
+      只保留最近 keep 份，旧的自动删。
+    返回新建的备份路径；目标不存在时返回 None。"""
+    if not os.path.exists(path):
+        return None
+    original = path + ".bak"
+    if not os.path.exists(original):
+        shutil.copy2(path, original)
+        _prune_backups(path, keep)
+        return original
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    candidate = f"{path}.bak-{stamp}"
+    n = 2
+    while os.path.exists(candidate):      # 同一秒内多次保存
+        candidate = f"{path}.bak-{stamp}-{n}"
+        n += 1
+    shutil.copy2(path, candidate)
+    _prune_backups(path, keep)
+    return candidate
+
+
+def _prune_backups(path: str, keep: int) -> None:
+    stamped = sorted(glob.glob(glob.escape(path) + ".bak-*"))
+    for old in stamped[:-keep] if keep > 0 else stamped:
+        try:
+            os.unlink(old)
+        except OSError:
+            pass
+
+
+def save_soundfont(sf: SoundFont, out_path: str, backup: bool = False,
+                   adopt: bool = False, progress=None, cancel=None) -> str:
+    """把 sf 保存到 out_path。backup=True 且目标已存在时先备份
+    （首次 .bak 永不覆盖，之后时间戳备份保留最近 5 份）。
+    先写临时文件再原子替换，避免写一半损坏原文件。返回实际写入路径。
+    progress(fraction 0..1) 按已写字节报告；cancel() 为 True 时在
+    替换原文件之前中止并抛 InterruptedError，原文件保持不变。"""
     out_path = os.path.abspath(out_path)
+    same = bool(sf.path) and os.path.exists(out_path) and os.path.samefile(out_path, sf.path)
     info = _build_info(sf)
     pdta = _build_pdta(sf)
     appended = sf.appended_smpl_bytes()
@@ -112,28 +153,55 @@ def save_soundfont(sf: SoundFont, out_path: str, backup: bool = False) -> str:
 
     directory = os.path.dirname(out_path) or "."
     fd, tmp_path = tempfile.mkstemp(prefix=".sf2reader-", suffix=".tmp", dir=directory)
+    total_bytes = 8 + riff_size
+
+    def report(done):
+        if progress is not None:
+            progress(max(0.0, min(1.0, done / max(1, total_bytes))))
+
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(b"RIFF" + struct.pack("<I", riff_size) + b"sfbk")
             out.write(info)
             out.write(b"LIST" + struct.pack("<I", sdta_body_size) + b"sdta")
             out.write(b"smpl" + struct.pack("<I", smpl_size))
-            sf.copy_smpl_to(out)
+            base = out.tell()
+            sf.copy_smpl_to(
+                out,
+                progress=lambda done, _t: report(base + done),
+                cancel=cancel)
+            if cancel is not None and cancel():
+                raise InterruptedError("cancelled")
             if appended:
                 out.write(appended)
+                report(out.tell())
             if smpl_size & 1:
                 out.write(b"\x00")
             if sf.has_sm24:
                 out.write(b"sm24" + struct.pack("<I", sm24_size))
-                sf.copy_sm24_to(out)
+                sf.copy_sm24_to(out, cancel=cancel)
                 if sm24_size > sf._sm24_size:
                     out.write(b"\x00" * (sm24_size - sf._sm24_size))
                 if sm24_size & 1:
                     out.write(b"\x00")
             out.write(pdta)
-        if backup and os.path.exists(out_path):
-            shutil.copy2(out_path, out_path + ".bak")
-        os.replace(tmp_path, out_path)
+            report(total_bytes)
+        if cancel is not None and cancel():
+            raise InterruptedError("cancelled")
+        if backup:
+            make_backup(out_path)
+        if same:
+            # Windows 不允许替换仍被映射/打开的文件：先放开，换完再打开
+            source = sf.path
+            sf.close()
+            try:
+                os.replace(tmp_path, out_path)
+            finally:
+                sf.reopen(source)
+        else:
+            os.replace(tmp_path, out_path)
+            if adopt:
+                sf.reopen(out_path)
     except BaseException:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)

@@ -212,12 +212,12 @@ STRINGS = {
                     "Root key override (-1 = sample pitch)",
                     "ルートキー上書き（-1=サンプルの音高）"),
     "zone_fine": _s("微调（音分）", "Fine tune (cents)", "微調整（セント）"),
-    "zone_atten": _s("衰减（centibel，0最响）",
+    "zone_atten": _s("衰减（centibel，10 cB = 1 dB，0最响）",
                      "Attenuation (centibels, 0 = loudest)",
                      "減衰（センチベル、0 が最大音量）"),
-    "zone_pan": _s("声像（-500左…500右）", "Pan (-500 left … 500 right)",
+    "zone_pan": _s("声像（-500左50%…0中央…500右50%）", "Pan (-500 = L 50% … 0 = C … 500 = R 50%)",
                    "パン（-500 左 … 500 右）"),
-    "zone_attack": _s("包络起音（timecents）", "Envelope attack (timecents)",
+    "zone_attack": _s("包络起音（timecents，0 = 1 秒）", "Envelope attack (timecents, 0 = 1 s)",
                       "エンベロープ アタック（timecents）"),
     "zone_decay": _s("包络衰减（timecents）", "Envelope decay (timecents)",
                      "エンベロープ ディケイ（timecents）"),
@@ -239,12 +239,14 @@ STRINGS = {
     "saved_as": _s("已另存为 {path}", "Saved as {path}",
                    "{path} に保存しました"),
     "overwrite_title": _s("覆盖原文件", "Overwrite Original", "元のファイルを上書き"),
-    "overwrite_msg": _s("覆盖 {name}？\n覆盖前会自动备份为 .bak。",
-                        "Overwrite {name}?\nA .bak backup is made first.",
-                        "{name} を上書きしますか？\n事前に .bak バックアップを作成します。"),
-    "saved_backup": _s("已保存，原文件备份为 .bak",
-                       "Saved; original backed up as .bak",
-                       "保存しました。元ファイルは .bak にバックアップ済み"),
+    "overwrite_msg": _s("覆盖 {name}？\n首次覆盖前备份为 .bak（永不覆盖），之后每次留时间戳备份（保留最近 5 份）。",
+                        "Overwrite {name}?\nThe first overwrite keeps a .bak forever; later saves leave timestamped backups (newest 5 kept).",
+                        "{name} を上書きしますか？\n初回は .bak を保持し、以降はタイムスタンプ付きバックアップ（最新 5 件）を残します。"),
+    "saved_backup": _s("已保存（备份：首次 .bak 永不覆盖，之后时间戳备份保留最近 5 份）",
+                       "Saved (backup: first .bak kept forever, then "
+                       "timestamped backups, newest 5 kept)",
+                       "保存しました（バックアップ：最初の .bak は保持、"
+                       "以降はタイムスタンプ付きを最新 5 件保持）"),
     "dlg_export_list": _s("导出预设列表", "Export Preset List",
                           "プリセット一覧を書き出し"),
     "export_failed": _s("导出失败", "Export Failed", "書き出しに失敗"),
@@ -301,6 +303,9 @@ STRINGS = {
         "<h2>SF2 读取器 {version}</h2>"
         "<p>打开、查看、试音、导出与编辑 SoundFont (.sf2) 文件。"
         "不随软件附带任何音色库。</p>"
+        "<p>1.1：Windows 原生标题栏随主题变色、新建空白音色库、"
+        "大库打开/保存/批量导出后台进行、参数显示人类单位、"
+        "备份保留原件与最近 5 份时间戳备份。</p>"
         "<p>发声引擎：{fluid}。</p>"
         "<h3>组件与许可证</h3><ul>"
         "<li><b>本软件</b> — MIT License</li>"
@@ -314,6 +319,10 @@ STRINGS = {
         "<h2>SF2 Reader {version}</h2>"
         "<p>Open, inspect, audition, export and edit SoundFont (.sf2) files. "
         "No soundfonts are bundled.</p>"
+        "<p>1.1: native Windows title bar follows the theme, new blank "
+        "SoundFonts, background open/save/batch export for large libraries, "
+        "human units for parameters, backups keep the original plus the "
+        "newest 5 timestamped copies.</p>"
         "<p>Audio engine: {fluid}.</p>"
         "<h3>Components &amp; licenses</h3><ul>"
         "<li><b>This app</b> — MIT License</li>"
@@ -328,6 +337,10 @@ STRINGS = {
         "<h2>SF2 リーダー {version}</h2>"
         "<p>SoundFont (.sf2) ファイルを開く・見る・試聴・書き出し・編集できます。"
         "音色ライブラリは同梱していません。</p>"
+        "<p>1.1：Windows ネイティブタイトルバーがテーマに追従、"
+        "空のサウンドフォント新規作成、大きなライブラリの"
+        "開く/保存/一括書き出しをバックグラウンド実行、"
+        "パラメーターの人間単位表示、バックアップは原本＋最新 5 件保持。</p>"
         "<p>音声エンジン：{fluid}。</p>"
         "<h3>コンポーネントとライセンス</h3><ul>"
         "<li><b>本アプリ</b> — MIT License</li>"
@@ -637,9 +650,9 @@ STRINGS = {
                       "{n} 個のゾーンを編集します。変更する項目にチェック："),
     "batch_mode_delta": _s("相对增减", "Relative ±", "相対 ±"),
     "batch_mode_abs": _s("设为", "Set to", "設定値"),
-    "batch_attenuation": _s("衰减（centibel）", "Attenuation (centibels)",
+    "batch_attenuation": _s("衰减（centibel，10 cB = 1 dB）", "Attenuation (centibels, 10 cB = 1 dB)",
                             "減衰（センチベル）"),
-    "batch_pan": _s("声像", "Pan", "パン"),
+    "batch_pan": _s("声像（-500左50%…500右50%）", "Pan (-500 = L 50% … 500 = R 50%)", "パン（-500=左50%…500=右50%）"),
     "batch_fine": _s("微调（音分）", "Fine tune (cents)", "微調整（セント）"),
     "batch_coarse": _s("粗调（半音）", "Coarse tune (semitones)",
                        "粗調整（半音）"),
@@ -701,3 +714,67 @@ STRINGS = {
     "hist_sample_pitch": _s("改采样原始音高", "Edit sample original pitch",
                             "サンプルの元の音高を編集"),
 }
+
+STRINGS.update({
+    "mode_view": _s("查看", "View", "閲覧"),
+    "mode_edit": _s("编辑", "Edit", "編集"),
+    "play_demo": _s("▶ 试听一段", "▶ Play Demo", "▶ 試聴"),
+    "stop_demo": _s("■ 停止试听", "■ Stop Demo", "■ 試聴を停止"),
+    "viewer_meta": _s("Bank {bank} · Patch {patch} · 键位 {lo}–{hi}",
+                      "Bank {bank} · Patch {patch} · keys {lo}–{hi}",
+                      "Bank {bank} · Patch {patch} · キー {lo}–{hi}"),
+    "viewer_instruments": _s("乐器：{names}", "Instruments: {names}", "楽器：{names}"),
+    "viewer_pick": _s("在左侧选一个音色", "Pick a preset on the left",
+                      "左の一覧から音色を選んでください"),
+    "viewer_no_file": _s("拖入一个 .sf2 文件开始", "Drop an .sf2 file to start",
+                         ".sf2 ファイルをドロップして開始"),
+    "unsaved_badge": _s("● 未保存", "● Unsaved", "● 未保存"),
+    "btn_save_as_dots": _s("另存为…", "Save As…", "別名で保存…"),
+    "btn_discard": _s("放弃修改", "Discard", "破棄する"),
+    "unsaved_keep": _s("有未保存的修改。要先另存吗？",
+                       "You have unsaved changes. Save them first?",
+                       "未保存の変更があります。先に保存しますか？"),
+})
+
+STRINGS.update({
+    # ---- v1.1: 新建空白库 / 原生窗口 / 后台任务 ----
+    "act_new_blank": _s("新建空白音色库", "New Blank SoundFont",
+                        "新規の空サウンドフォント"),
+    "untitled_library": _s("未命名音色库", "Untitled SoundFont",
+                           "無題のサウンドフォント"),
+    "blank_created": _s("已新建空白音色库，导入 WAV 后另存为 .sf2",
+                        "Blank SoundFont created — import WAVs, then Save As .sf2",
+                        "空のサウンドフォントを作成しました。WAV を読み込んで .sf2 に保存してください"),
+    "mica_backdrop": _s("云母（Mica）窗口背景", "Mica window backdrop",
+                        "マイカ（Mica）ウィンドウ背景"),
+    "task_opening": _s("正在打开 {name}…", "Opening {name}…",
+                       "{name} を開いています…"),
+    "task_saving": _s("正在保存 {name}…", "Saving {name}…",
+                      "{name} を保存しています…"),
+    "task_exporting": _s("正在导出…", "Exporting…", "書き出しています…"),
+    "task_cancelling": _s("正在取消…", "Cancelling…", "キャンセル中…"),
+    "task_cancelled": _s("已取消", "Cancelled", "キャンセルしました"),
+    "task_progress_files": _s("{done}/{total} · {name}",
+                              "{done}/{total} · {name}",
+                              "{done}/{total} · {name}"),
+    # ---- v1.1: 人类单位 / 有效值 ----
+    "zone_coarse": _s("粗调（半音）", "Coarse tune (semitones)",
+                      "粗調整（半音）"),
+    "zone_inherited": _s("继承", "inherited", "継承"),
+    "zone_overridden": _s("已覆盖", "overridden", "上書き済み"),
+    "zone_default": _s("默认", "default", "既定値"),
+    "zone_effective_hint": _s(
+        "显示的是有效值（全局区域继承已解析）；只改动的项会写入本区域。",
+        "Values shown are effective (global-zone inheritance resolved); "
+        "only fields you change are written to this zone.",
+        "表示は有効値（グローバルゾーンの継承を解決済み）。"
+        "変更した項目だけがこのゾーンに書き込まれます。"),
+    "sample_mode_none": _s("无循环", "No loop", "ループなし"),
+    "sample_mode_loop": _s("循环", "Loop", "ループ"),
+    "sample_mode_unused": _s("未使用", "Unused", "未使用"),
+    "sample_mode_loop_release": _s("循环，松键后播完尾段",
+                                   "Loop until release, then tail",
+                                   "リリースまでループ後、末尾を再生"),
+    "hist_zone_coarse": _s("改区域粗调", "Edit zone coarse tune",
+                           "ゾーンの粗調整を編集"),
+})
