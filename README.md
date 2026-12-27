@@ -2,9 +2,13 @@
 
 打开、查看、试音、导出与编辑 SoundFont（`.sf2`）文件的桌面小工具。
 面向普通音乐制作者：装好就能双击 `.sf2` 打开，不需要 Python 或任何开发环境。
-Windows 10/11，中文界面，简洁但精致。能打开几百 MB 的音色库。
+Windows 10/11，简洁但精致。界面支持简体中文 / English / 日本語，
+菜单「语言 Language」即时切换并记住选择；首次启动跟随系统语言。
+能打开几百 MB 的音色库。
 
 ![界面截图](docs/screenshot.png)
+
+![图标](docs/icon.png)
 
 ## 功能
 
@@ -19,13 +23,23 @@ Windows 10/11，中文界面，简洁但精致。能打开几百 MB 的音色库
   - 钢琴卷帘：点击画音符、拖动移动、拖右边缘改长短、滚轮改力度、右键删除，
     循环播放，可导入 MIDI 试听。
   - 单个采样直接播放，显示波形和循环点。
-  - 发声优先用系统 FluidSynth；没装则自动用内置纯 Python 合成
-    （变调重采样 + 音量包络 + 循环 + 声像），照样能听。
+  - Windows 安装包内附 FluidSynth 官方二进制（v2.3.6，LGPL，独立 DLL
+    可替换），开箱即是低延迟发声；找不到时自动用内置纯 Python 合成
+    （变调重采样 + 音量包络 + 循环 + 声像，带音符缓存、32 复音抢占、
+    后台渲染不卡界面），照样能听。
+  - A/B 对比试听：底部切换「A 原始 / B 编辑后」，改参数前后直接对比。
+  - 最近打开列表（文件菜单）与收藏预设（★，可只看收藏），都持久保存。
   - 外接 MIDI 键盘：装了 `mido` / `python-rtmidi` 时可用（工具菜单里连接）。
 - **导出**
   - 预设列表导出 TXT / CSV / JSON（Bank、Patch、名称、键位范围、乐器）。
   - 批量导出：选一个文件夹（含子文件夹），每个 SF2 各出一份，另出一份汇总表；
     读不出的文件在汇总里写明原因，不中断整批。
+- **采样导出与 WAV 导入**
+  - 单个采样导出 WAV，或批量导出选中/全部采样到文件夹；文件名带根音
+    （如 `003_Piano_C4.wav`），循环点与原始音高写入 WAV 的 smpl 块。
+  - 导入 WAV 新建采样/乐器/预设：支持 PCM 8/16/24/32 位与 float，
+    双声道自动拆左右采样；可设 Bank、键位范围、根音与是否用循环点，
+    保存后可被重新打开，采样数据逐字节一致。
 - **编辑**
   - 预设：改名、改 Bank/Patch（重复时提示）、复制、删除、新建。
   - 乐器区域：键位/力度范围、根音、微调、音量（衰减）、声像、音量包络。
@@ -50,7 +64,8 @@ python main.py            # 或 python main.py 某个文件.sf2
 ```
 
 可选依赖（MIDI 键盘）：`pip install mido python-rtmidi`。
-可选发声引擎：系统安装 [FluidSynth](https://www.fluidsynth.org/) 后自动启用。
+源码运行时若系统装有 [FluidSynth](https://www.fluidsynth.org/) 会自动启用；
+或把官方 win10-x64 包的 DLL 放到程序旁/`fluidsynth/` 子目录。
 
 ## 在 Windows 上打包
 
@@ -83,7 +98,9 @@ sf2reader/
   writer.py             SF2 回写（重建 pdta，sdta 流式拷贝）
   export.py             TXT/CSV/JSON 导出与批量导出
   edit.py               编辑操作与撤销/重做
-  synth.py              FluidSynth 调用 + 纯 Python 回退合成
+  synth.py              FluidSynth 调用（随包 DLL 优先）+ 纯 Python 回退合成（缓存/复音）
+  wav_io.py             WAV 导入解析 / 采样导出（smpl 循环块）
+  i18n.py               多语言翻译表（简体中文 / English / 日本語）
   midi.py               最小 MIDI 文件解析（卷帘导入）
   gui/                  PySide6 界面
 packaging/              PyInstaller spec、Inno Setup 脚本、构建批处理
@@ -100,7 +117,7 @@ tests/                  核心测试
 | --- | --- | --- |
 | Python | PSF License | 运行时 |
 | PySide6 / Qt | LGPL v3 | 动态链接、未修改 Qt 本身；打包为 onedir，Qt 库以独立文件分发，用户可自行替换 |
-| FluidSynth（可选） | LGPL v2.1+ | 系统自备时动态调用，不随包分发 |
+| FluidSynth 2.3.6 | LGPL v2.1+ | Windows 安装包内附官方二进制 DLL，动态调用、未修改，许可证文本随包（LICENSE-fluidsynth.txt），用户可自行替换 DLL |
 | mido / python-rtmidi（可选） | MIT | MIDI 键盘输入 |
 
 LGPL 说明：本软件以动态链接方式使用 PySide6/Qt 与 FluidSynth，不修改其源码；

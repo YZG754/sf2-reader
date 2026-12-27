@@ -9,3 +9,6 @@ packaging/Output/
 *.bak
 *.egg-info/
 .pytest_cache/
+packaging/fluidsynth/
+fluidsynth.zip
+fluidsynth-pkg/
