@@ -97,7 +97,8 @@ def find_voices(sf: SoundFont, preset: Preset, key: int, vel: int) -> list:
     return voices
 
 
-def _render_voice(sf, sample_index, gens, key, vel, duration, release_at):
+def _render_voice(sf, sample_index, gens, key, vel, duration, release_at,
+                  bend_semitones: float = 0.0):
     sh = sf.samples[sample_index]
     data = sf.read_sample(sample_index)
     if not data or sh.sample_rate <= 0:
@@ -123,7 +124,7 @@ def _render_voice(sf, sample_index, gens, key, vel, duration, release_at):
     fixed_key = gens.get(GEN_KEYNUM, -1)
     play_key = fixed_key if 0 <= fixed_key <= 127 else key
     scale = gens.get(GEN_SCALE_TUNING, 100) / 100.0
-    semis = ((play_key - root) * scale
+    semis = ((play_key - root) * scale + bend_semitones
              + gens.get(GEN_COARSE_TUNE, 0)
              + (gens.get(GEN_FINE_TUNE, 0) + sh.pitch_correction) / 100.0)
     rate = sh.sample_rate * (2.0 ** (semis / 12.0))
@@ -263,13 +264,14 @@ class NoteCache:
         self.hits = 0
         self.misses = 0
 
-    def _key(self, sf, preset, key, vel, duration, release_at):
+    def _key(self, sf, preset, key, vel, duration, release_at, bend=0.0):
         return (sf.path, sf.file_size, id(preset), preset.bank, preset.patch,
                 key, _vel_bucket(vel), round(duration, 3),
-                None if release_at is None else round(release_at, 3))
+                None if release_at is None else round(release_at, 3),
+                round(float(bend), 2))
 
-    def get(self, sf, preset, key, vel, duration, release_at):
-        k = self._key(sf, preset, key, vel, duration, release_at)
+    def get(self, sf, preset, key, vel, duration, release_at, bend=0.0):
+        k = self._key(sf, preset, key, vel, duration, release_at, bend)
         with self._lock:
             wav = self._cache.get(k)
             if wav is not None:
@@ -279,8 +281,8 @@ class NoteCache:
                 self.misses += 1
             return wav
 
-    def put(self, sf, preset, key, vel, duration, release_at, wav):
-        k = self._key(sf, preset, key, vel, duration, release_at)
+    def put(self, sf, preset, key, vel, duration, release_at, wav, bend=0.0):
+        k = self._key(sf, preset, key, vel, duration, release_at, bend)
         with self._lock:
             old = self._cache.pop(k, None)
             if old is not None:
@@ -305,13 +307,14 @@ class NoteCache:
 note_cache = NoteCache()
 
 
-def _mix_voices(sf, preset, key, vel, duration, release_at, total):
+def _mix_voices(sf, preset, key, vel, duration, release_at, total,
+                bend_semitones: float = 0.0):
     voices = find_voices(sf, preset, key, vel)[:MAX_VOICES]
     mix_l = [0.0] * total
     mix_r = [0.0] * total
     for sample_index, gens in voices:
         rendered = _render_voice(sf, sample_index, gens, key, vel,
-                                 duration, release_at)
+                                 duration, release_at, bend_semitones)
         if rendered is None:
             continue
         vl, vr = rendered
@@ -323,19 +326,22 @@ def _mix_voices(sf, preset, key, vel, duration, release_at, total):
 
 def render_note(sf: SoundFont, preset: Preset, key: int, vel: int = 100,
                 duration: float = 2.0, release_at: float = None,
-                use_cache: bool = True) -> bytes:
+                use_cache: bool = True,
+                bend_semitones: float = 0.0) -> bytes:
     """渲染一个音符为 WAV 字节（立体声 44.1kHz 16 位）。默认走缓存：
     同预设/键位/力度桶重复弹奏直接返回，不重渲染。"""
     if use_cache:
-        cached = note_cache.get(sf, preset, key, vel, duration, release_at)
+        cached = note_cache.get(sf, preset, key, vel, duration, release_at,
+                                bend_semitones)
         if cached is not None:
             return cached
     total = int(duration * OUT_RATE)
     mix_l, mix_r = _mix_voices(sf, preset, key, _vel_bucket(vel),
-                               duration, release_at, total)
+                               duration, release_at, total, bend_semitones)
     wav = _mix_to_wav(mix_l, mix_r)
     if use_cache:
-        note_cache.put(sf, preset, key, vel, duration, release_at, wav)
+        note_cache.put(sf, preset, key, vel, duration, release_at, wav,
+                       bend_semitones)
     return wav
 
 
@@ -356,7 +362,7 @@ def _steal_voices(notes: list, max_voices: int = MAX_VOICES) -> list:
 
 
 def render_notes(sf: SoundFont, preset: Preset, notes: list,
-                 tail: float = 0.5) -> bytes:
+                 tail: float = 0.5, bend_semitones: float = 0.0) -> bytes:
     """notes: [(start_sec, key, vel, dur_sec)]，渲染成一段 WAV（钢琴卷帘用）。
     同时发声上限 MAX_VOICES，超出抢最旧声部。"""
     if not notes:
@@ -371,7 +377,8 @@ def render_notes(sf: SoundFont, preset: Preset, notes: list,
         span = min(total - offset, int((dur + tail) * OUT_RATE))
         if span <= 0:
             continue
-        vl, vr = _mix_voices(sf, preset, key, vel, dur + tail, dur, span)
+        vl, vr = _mix_voices(sf, preset, key, vel, dur + tail, dur, span,
+                             bend_semitones)
         seg_l = mix_l[offset:offset + span]
         seg_r = mix_r[offset:offset + span]
         mix_l[offset:offset + span] = [a + b for a, b in zip(seg_l, vl)]
@@ -523,6 +530,20 @@ class FluidSynth:
     def note_off(self, key: int) -> None:
         if self.available:
             self.lib.fluid_synth_noteoff(self.synth, 0, key)
+
+    def cc(self, control: int, value: int) -> None:
+        if self.available:
+            self.lib.fluid_synth_cc(self.synth, 0, int(control),
+                                    max(0, min(127, int(value))))
+
+    def sustain(self, on: bool) -> None:
+        self.cc(64, 127 if on else 0)
+
+    def pitch_bend(self, value: int) -> None:
+        """value: -8192..8191，0 为中心。"""
+        if self.available:
+            self.lib.fluid_synth_pitch_bend(
+                self.synth, 0, max(-8192, min(8191, int(value))))
 
     def close(self) -> None:
         if self.lib is None:

@@ -110,3 +110,48 @@ def parse_midi_file(path: str) -> dict:
     notes.sort()
     bpm = 60e6 / tempo_events[-1][1] if tempo_events else 120.0
     return {"notes": notes, "bpm": bpm}
+
+
+def _write_vlq(value: int) -> bytes:
+    value = max(0, int(value))
+    chunks = [value & 0x7F]
+    value >>= 7
+    while value:
+        chunks.append((value & 0x7F) | 0x80)
+        value >>= 7
+    return bytes(reversed(chunks))
+
+
+def write_midi_file(path: str, notes, bpm: float = 120.0,
+                    ticks_per_beat: int = 480) -> int:
+    """把音符写成标准 MIDI 文件（format 0，单轨）。
+    notes: [(start_sec, key, vel, dur_sec)]，与 parse_midi_file 返回格式一致，
+    导出后再导入可往返。返回写入的音符数。"""
+    bpm = bpm if bpm and bpm > 0 else 120.0
+    sec_per_beat = 60.0 / bpm
+    tempo_us = int(round(60e6 / bpm))
+    events = []  # (tick, order, bytes)  order: note-off 先于同 tick 的 note-on
+    count = 0
+    for start, key, vel, dur in notes:
+        key = max(0, min(127, int(key)))
+        vel = max(1, min(127, int(vel)))
+        start_tick = int(round(max(0.0, start) / sec_per_beat * ticks_per_beat))
+        dur_tick = max(1, int(round(max(0.01, dur) / sec_per_beat
+                                    * ticks_per_beat)))
+        events.append((start_tick, 1, bytes([0x90, key, vel])))
+        events.append((start_tick + dur_tick, 0, bytes([0x80, key, 0x40])))
+        count += 1
+    events.sort(key=lambda e: (e[0], e[1]))
+    track = bytearray()
+    track += _write_vlq(0) + b"\xff\x51\x03" + tempo_us.to_bytes(3, "big")
+    track += _write_vlq(0) + b"\xff\x58\x04\x04\x02\x18\x08"  # 4/4
+    last_tick = 0
+    for tick, _order, payload in events:
+        track += _write_vlq(tick - last_tick) + payload
+        last_tick = tick
+    track += _write_vlq(0) + b"\xff\x2f\x00"
+    header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, ticks_per_beat)
+    with open(path, "wb") as fh:
+        fh.write(header)
+        fh.write(b"MTrk" + struct.pack(">I", len(track)) + bytes(track))
+    return count

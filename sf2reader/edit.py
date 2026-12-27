@@ -6,7 +6,8 @@ import copy
 
 from .i18n import tr
 from .model import (
-    GEN_FINE_TUNE, GEN_INITIAL_ATTENUATION, GEN_INSTRUMENT, GEN_KEY_RANGE,
+    GEN_COARSE_TUNE, GEN_FINE_TUNE, GEN_INITIAL_ATTENUATION,
+    GEN_INSTRUMENT, GEN_KEY_RANGE,
     GEN_OVERRIDING_ROOT_KEY, GEN_PAN, GEN_SAMPLE_ID, GEN_SAMPLE_MODES,
     GEN_VEL_RANGE, Generator, Instrument, Preset, SampleHeader, Zone,
 )
@@ -39,8 +40,8 @@ class EditSession:
     def set_original(self) -> None:
         self._original = self._snapshot()
 
-    def _begin(self) -> None:
-        self._undo.append(self._snapshot())
+    def _begin(self, label: str = None) -> None:
+        self._undo.append((label or tr("hist_edit"), self._snapshot()))
         if len(self._undo) > 100:
             self._undo.pop(0)
         self._redo.clear()
@@ -57,18 +58,38 @@ class EditSession:
     def undo(self) -> bool:
         if not self._undo:
             return False
-        self._redo.append(self._snapshot())
-        self._restore(self._undo.pop())
+        label, snap = self._undo.pop()
+        self._redo.append((label, self._snapshot()))
+        self._restore(snap)
         self.dirty = True
         return True
 
     def redo(self) -> bool:
         if not self._redo:
             return False
-        self._undo.append(self._snapshot())
-        self._restore(self._redo.pop())
+        label, snap = self._redo.pop()
+        self._undo.append((label, self._snapshot()))
+        self._restore(snap)
         self.dirty = True
         return True
+
+    def history(self):
+        """撤销历史：返回 (labels, current_index)。labels[0] 是初始状态。"""
+        labels = [tr("hist_initial")]
+        labels += [label for label, _s in self._undo]
+        labels += [label for label, _s in reversed(self._redo)]
+        return labels, len(self._undo)
+
+    def jump_to(self, index: int) -> bool:
+        """跳到历史中的某个状态（0=初始）。"""
+        labels, current = self.history()
+        index = max(0, min(len(labels) - 1, int(index)))
+        moved = False
+        while current > index and self.undo():
+            current -= 1; moved = True
+        while current < index and self.redo():
+            current += 1; moved = True
+        return moved
 
     def mark_saved(self) -> None:
         self.dirty = False
@@ -82,19 +103,19 @@ class EditSession:
         return None
 
     def rename_preset(self, preset: Preset, name: str) -> None:
-        self._begin()
+        self._begin(tr("hist_rename_preset", name=name))
         preset.name = name
 
     def set_preset_bank_patch(self, preset: Preset, bank: int, patch: int):
         """改 bank/patch。返回冲突的预设或 None（仍会执行修改，调用方负责提示）。"""
         dup = self.find_duplicate(bank, patch, exclude=preset)
-        self._begin()
+        self._begin(tr("hist_bank_patch", name=preset.name))
         preset.bank = max(0, min(65535, int(bank)))
         preset.patch = max(0, min(65535, int(patch)))
         return dup
 
     def copy_preset(self, preset: Preset) -> Preset:
-        self._begin()
+        self._begin(tr("hist_copy_preset", name=preset.name))
         new = copy.deepcopy(preset)
         new.name = (preset.name + tr("copy_suffix"))[:20]
         # 找一个空闲 patch，避免直接重复
@@ -107,14 +128,14 @@ class EditSession:
         return new
 
     def delete_preset(self, preset: Preset) -> None:
-        self._begin()
+        self._begin(tr("hist_delete_preset", name=preset.name))
         self.sf.presets = [p for p in self.sf.presets if p is not preset]
 
     def new_preset(self, name: str = None, bank: int = 0, patch: int = 0,
                    instrument_index: int = 0) -> Preset:
-        self._begin()
         if name is None:
             name = tr("new_preset_name")
+        self._begin(tr("hist_new_preset", name=name))
         zone = Zone(generators=[Generator(GEN_INSTRUMENT, instrument_index)])
         preset = Preset(name=name, bank=bank, patch=patch, zones=[zone])
         self.sf.presets.append(preset)
@@ -122,33 +143,33 @@ class EditSession:
 
     # ---------- 乐器区域 ----------
     def set_zone_key_range(self, zone: Zone, lo: int, hi: int) -> None:
-        self._begin()
+        self._begin(tr("hist_zone_key"))
         zone.set_range(GEN_KEY_RANGE, lo, hi)
 
     def set_zone_vel_range(self, zone: Zone, lo: int, hi: int) -> None:
-        self._begin()
+        self._begin(tr("hist_zone_vel"))
         zone.set_range(GEN_VEL_RANGE, lo, hi)
 
     def set_zone_root_key(self, zone: Zone, root_key) -> None:
         """root_key 为 None 时清除根音覆盖（用采样原始音高）。"""
-        self._begin()
+        self._begin(tr("hist_zone_root"))
         if root_key is None:
             zone.remove_gen(GEN_OVERRIDING_ROOT_KEY)
         else:
             zone.set_gen(GEN_OVERRIDING_ROOT_KEY, max(0, min(127, int(root_key))))
 
     def set_zone_fine_tune(self, zone: Zone, cents: int) -> None:
-        self._begin()
+        self._begin(tr("hist_zone_fine"))
         zone.set_gen(GEN_FINE_TUNE, max(-99, min(99, int(cents))))
 
     def set_zone_volume(self, zone: Zone, attenuation_cb: int) -> None:
         """音量以初始衰减（centibel，0=最响）表示。"""
-        self._begin()
+        self._begin(tr("hist_zone_volume"))
         zone.set_gen(GEN_INITIAL_ATTENUATION, max(0, min(1440, int(attenuation_cb))))
 
     def set_zone_pan(self, zone: Zone, pan: int) -> None:
         """声像 -500（左）.. 500（右），单位 0.1%。"""
-        self._begin()
+        self._begin(tr("hist_zone_pan"))
         zone.set_gen(GEN_PAN, max(-500, min(500, int(pan))))
 
     def set_zone_envelope(self, zone: Zone, delay=None, attack=None, hold=None,
@@ -157,7 +178,7 @@ class EditSession:
         from .model import (GEN_ATTACK_VOL_ENV, GEN_DECAY_VOL_ENV,
                             GEN_DELAY_VOL_ENV, GEN_HOLD_VOL_ENV,
                             GEN_RELEASE_VOL_ENV, GEN_SUSTAIN_VOL_ENV)
-        self._begin()
+        self._begin(tr("hist_zone_envelope"))
         for oper, value in ((GEN_DELAY_VOL_ENV, delay), (GEN_ATTACK_VOL_ENV, attack),
                             (GEN_HOLD_VOL_ENV, hold), (GEN_DECAY_VOL_ENV, decay),
                             (GEN_SUSTAIN_VOL_ENV, sustain),
@@ -166,8 +187,51 @@ class EditSession:
                 zone.set_gen(oper, int(value))
 
     def set_zone_generator(self, zone: Zone, oper: int, amount: int) -> None:
-        self._begin()
+        self._begin(tr("hist_zone_gen"))
         zone.set_gen(oper, int(amount))
+
+
+    # ---------- 批量编辑区域 ----------
+    def batch_edit_zones(self, zones, changes: dict) -> int:
+        """批量修改多个乐器区域，一步撤销。
+        changes: {字段: (模式, 值)}，模式 "delta"=相对 / "abs"=设为该值。
+        字段 attenuation/pan/fine_tune/coarse_tune 支持两种模式；
+        key_lo/key_hi/vel_lo/vel_hi 仅 delta 平移端点；
+        root_key 仅 abs（-1 清除覆盖）。返回修改的区域数。"""
+        zones = list(zones)
+        if not zones or not changes:
+            return 0
+        self._begin(tr("hist_batch_zones", n=len(zones)))
+        scalar = {
+            "attenuation": (GEN_INITIAL_ATTENUATION, 0, 1440),
+            "pan": (GEN_PAN, -500, 500),
+            "fine_tune": (GEN_FINE_TUNE, -99, 99),
+            "coarse_tune": (GEN_COARSE_TUNE, -120, 120),
+        }
+        for zone in zones:
+            for field, (mode, value) in changes.items():
+                value = int(value)
+                if field in scalar:
+                    oper, lo, hi = scalar[field]
+                    cur = zone.gen_amount(oper, 0)
+                    new = cur + value if mode == "delta" else value
+                    zone.set_gen(oper, max(lo, min(hi, new)))
+                elif field in ("key_lo", "key_hi", "vel_lo", "vel_hi"):
+                    oper = GEN_KEY_RANGE if field.startswith("key") else GEN_VEL_RANGE
+                    rlo, rhi = (zone.key_range if oper == GEN_KEY_RANGE
+                                else zone.vel_range)
+                    if field.endswith("_lo"):
+                        rlo = max(0, min(127, rlo + value))
+                    else:
+                        rhi = max(0, min(127, rhi + value))
+                    zone.set_range(oper, rlo, rhi)
+                elif field == "root_key":
+                    if value < 0:
+                        zone.remove_gen(GEN_OVERRIDING_ROOT_KEY)
+                    else:
+                        zone.set_gen(GEN_OVERRIDING_ROOT_KEY,
+                                     max(0, min(127, value)))
+        return len(zones)
 
     # ---------- WAV 导入 ----------
     def add_sample(self, name, data, sample_rate, root_key=60, loop=None,
@@ -202,7 +266,7 @@ class EditSession:
                           root_key: int = None, use_loop: bool = True):
         """由 parse_wav() 结果新建乐器+预设。双声道拆左右采样+声像区域。
         返回新建的 Preset。bank 内 patch 自动找空位。"""
-        self._begin()
+        self._begin(tr("hist_import_wav"))
         sf = self.sf
         name = (name or wav.get("name") or tr("new_preset_name"))[:20]
         root = root_key if root_key is not None else (
@@ -247,18 +311,18 @@ class EditSession:
 
     # ---------- 采样 ----------
     def rename_sample(self, index: int, name: str) -> None:
-        self._begin()
+        self._begin(tr("hist_rename_sample", name=name))
         self.sf.samples[index].name = name
 
     def set_sample_loop(self, index: int, start_loop: int, end_loop: int) -> None:
-        self._begin()
+        self._begin(tr("hist_sample_loop"))
         sh = self.sf.samples[index]
         sh.start_loop = max(sh.start, min(sh.end, int(start_loop)))
         sh.end_loop = max(sh.start_loop, min(sh.end, int(end_loop)))
 
     def set_sample_original_pitch(self, index: int, pitch: int,
                                   correction: int = None) -> None:
-        self._begin()
+        self._begin(tr("hist_sample_pitch"))
         sh = self.sf.samples[index]
         sh.original_pitch = max(0, min(127, int(pitch)))
         if correction is not None:
