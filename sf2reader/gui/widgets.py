@@ -1,11 +1,12 @@
 """自定义控件：钢琴键盘 / 波形 / 钢琴卷帘。简洁但精致的视觉风格。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from ..i18n import tr
+from .controls import mix
 from .theme import palette
 
 
@@ -33,6 +34,27 @@ class PianoWidget(QWidget):
         self.setMouseTracking(True)
         self.sounding = (0, 127)
         self.pressed = set()
+        self._mouse_key = None
+        self._glow = {}     # 键 -> 松开后的余晖 1→0
+        self._glow_timer = QTimer(self)
+        self._glow_timer.setInterval(16)
+        self._glow_timer.timeout.connect(self._decay_glow)
+
+    def _decay_glow(self):
+        self._glow = {k: v * 0.86 for k, v in self._glow.items() if v > 0.06}
+        if not self._glow:
+            self._glow_timer.stop()
+        self.update()
+
+    def _key_color(self, key, base):
+        if key in self.pressed:
+            return _c("accent")
+        t = self._glow.get(key, 0.0)
+        return mix(_c(base), _c("accent"), t) if t else _c(base)
+
+    def release_all(self):
+        for key in list(self.pressed):
+            self.release(key)
         self._mouse_key = None
 
     def set_sounding_range(self, lo: int, hi: int) -> None:
@@ -76,6 +98,8 @@ class PianoWidget(QWidget):
     def release(self, key: int, emit: bool = True) -> None:
         if key in self.pressed:
             self.pressed.discard(key)
+            self._glow[key] = 1.0
+            self._glow_timer.start()
             self.update()
             if emit:
                 self.note_off.emit(key)
@@ -111,12 +135,8 @@ class PianoWidget(QWidget):
             if k % 12 in BLACK:
                 continue
             r = rects[k]
-            if k in self.pressed:
-                color = _c("accent")
-            elif lo <= k <= hi:
-                color = _c("white_key")
-            else:
-                color = _c("white_key_off")
+            color = self._key_color(
+                k, "white_key" if lo <= k <= hi else "white_key_off")
             painter.fillRect(r, color)
             painter.setPen(QPen(_c("line"), 1))
             painter.drawRect(r.adjusted(0, 0, -1, -1))
@@ -128,12 +148,8 @@ class PianoWidget(QWidget):
             if k % 12 not in BLACK:
                 continue
             r = rects[k]
-            if k in self.pressed:
-                color = _c("accent")
-            elif lo <= k <= hi:
-                color = _c("black_key")
-            else:
-                color = _c("black_key_off")
+            color = self._key_color(
+                k, "black_key" if lo <= k <= hi else "black_key_off")
             painter.fillRect(r, color)
             painter.setPen(QPen(_c("black_key_edge"), 1))
             painter.drawRect(r.adjusted(0, 0, -1, -1))
@@ -282,7 +298,7 @@ class WaveformWidget(QWidget):
         if self.title:
             painter.setPen(_c("muted"))
             painter.drawText(rect.adjusted(8, 4, -8, 0),
-                             Qt.AlignRight | Qt.AlignTop, self.title)
+                             Qt.AlignRight | Qt.AlignBottom, self.title)
         if vlen < n:
             painter.setPen(_c("muted"))
             painter.drawText(rect.adjusted(8, 0, -8, -4),
@@ -299,7 +315,7 @@ class PianoRollWidget(QWidget):
 
     ROW_H = 14
     BEAT_W = 56
-    LOW, HIGH = 36, 96
+    LOW, HIGH = 21, 108
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -311,6 +327,15 @@ class PianoRollWidget(QWidget):
         self.loop_beats = 8.0
         self.selected = None
         self._drag = None     # (mode, index, offset_beat, offset_key)
+        self.playhead = None  # 拍
+
+    def set_playhead(self, seconds):
+        self.playhead = None if seconds < 0 else seconds * self.bpm / 60.0
+        self.update()
+
+    def _fit_width(self):
+        end = max([self.loop_beats] + [n[0] + n[3] for n in self.notes])
+        self.setMinimumWidth(max(720, int(self._x(end)) + 40))
 
     # 坐标换算
     def _x(self, beat):
@@ -336,6 +361,7 @@ class PianoRollWidget(QWidget):
             end = max(n[0] + n[3] for n in self.notes)
             self.loop_beats = max(4.0, float(int(end) + 1))
         self.selected = None
+        self._fit_width()
         self.update()
         self.notes_changed.emit()
 
@@ -439,6 +465,10 @@ class PianoRollWidget(QWidget):
         lx = int(self._x(self.loop_beats))
         painter.setPen(QPen(_c("accent"), 1, Qt.DashLine))
         painter.drawLine(lx, 0, lx, self.height())
+        if self.playhead is not None:
+            x = int(self._x(self.playhead))
+            painter.setPen(QPen(_c("loop"), 2))
+            painter.drawLine(x, 0, x, self.height())
         # 音符
         for i, (s, k, v, d) in enumerate(self.notes):
             rect = QRect(int(self._x(s)) + 1, self._y(k) + 2,
