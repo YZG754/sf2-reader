@@ -9,22 +9,23 @@ import tempfile
 
 from PySide6.QtCore import (QLocale, QObject, QRunnable, QSettings, Qt,
                             QThreadPool, QTimer, QUrl, Signal)
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont,
+                           QGuiApplication, QIcon, QKeySequence)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
-    QScrollArea, QSpinBox, QSplitter, QStatusBar, QTabWidget, QTableWidget,
-    QTableWidgetItem,
-    QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDockWidget,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QSlider, QScrollArea,
+    QSpinBox, QSplitter, QStatusBar, QTabWidget, QTextBrowser, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
 from ..i18n import LANGUAGES, detect_language, set_language, tr
 from ..edit import EditSession
 from ..export import batch_export, export_file
-from ..midi import parse_midi_file
+from ..midi import parse_midi_file, write_midi_file
 from ..model import GEN_NAMES, GEN_SAMPLE_ID
 from ..parser import SoundFont
 from ..synth import (FluidSynth, note_cache, render_note, render_notes,
@@ -32,53 +33,9 @@ from ..synth import (FluidSynth, note_cache, render_note, render_notes,
 from ..wav_io import (export_sample_wav, export_samples_batch, parse_wav,
                       sample_filename)
 from ..writer import save_soundfont
+from .theme import build_style, palette, set_theme
 from .widgets import PianoRollWidget, PianoWidget, WaveformWidget, note_name
 
-STYLE = """
-QMainWindow, QWidget { background: #f7f4ee; color: #26221d;
-    font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
-    font-size: 13px; }
-QFrame#card { background: #fbf9f5; border: 1px solid #e3ddd2; border-radius: 10px; }
-QLabel#title { font-size: 16px; font-weight: 600; }
-QLabel#muted { color: #8a8175; }
-QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #ddd5c6;
-    border-radius: 7px; padding: 5px 9px; }
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #b07d2b; }
-QPushButton { background: #ffffff; border: 1px solid #ddd5c6; border-radius: 7px;
-    padding: 6px 14px; }
-QPushButton:hover { border-color: #b07d2b; color: #8a5f1d; }
-QPushButton:pressed { background: #f3ecdd; }
-QPushButton#primary { background: #b07d2b; border-color: #b07d2b; color: #ffffff; }
-QPushButton#primary:hover { background: #9a6c24; color: #ffffff; }
-QTableWidget, QTreeWidget, QListWidget { background: #fbf9f5;
-    border: 1px solid #e3ddd2; border-radius: 10px; outline: none; }
-QTableWidget::item, QTreeWidget::item, QListWidget::item { padding: 4px 6px; }
-QTableWidget::item:selected, QTreeWidget::item:selected,
-QListWidget::item:selected { background: #e8dcc4; color: #26221d; }
-QHeaderView::section { background: #f1ece2; border: none;
-    border-bottom: 1px solid #e3ddd2; padding: 6px; color: #6f6657; }
-QTabWidget::pane { border: 1px solid #e3ddd2; border-radius: 10px;
-    background: #fbf9f5; top: -1px; }
-QTabBar::tab { background: transparent; border: none; padding: 7px 16px;
-    color: #8a8175; }
-QTabBar::tab:selected { color: #26221d; font-weight: 600;
-    border-bottom: 2px solid #b07d2b; }
-QMenuBar { background: #f7f4ee; border-bottom: 1px solid #e3ddd2; }
-QMenuBar::item:selected { background: #e8dcc4; border-radius: 5px; }
-QMenu { background: #fbf9f5; border: 1px solid #e3ddd2; border-radius: 8px;
-    padding: 4px; }
-QMenu::item { padding: 5px 22px; border-radius: 5px; }
-QMenu::item:selected { background: #e8dcc4; }
-QStatusBar { background: #f7f4ee; color: #8a8175;
-    border-top: 1px solid #e3ddd2; }
-QSlider::groove:horizontal { height: 4px; background: #e3ddd2; border-radius: 2px; }
-QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0;
-    background: #b07d2b; border-radius: 7px; }
-QSplitter::handle { background: transparent; width: 8px; }
-QScrollBar:vertical { background: transparent; width: 9px; }
-QScrollBar::handle:vertical { background: #d8cfbc; border-radius: 4px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-"""
 
 # 电脑键盘映射：两行
 KEY_MAP = {}
@@ -131,7 +88,15 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(icon_path))
         self.resize(1180, 760)
         self.setAcceptDrops(True)
-        self.setStyleSheet(STYLE)
+        self.theme_mode = self.settings.value("theme", "system")
+        if self.theme_mode not in ("system", "light", "dark"):
+            self.theme_mode = "system"
+        self._apply_theme()
+        try:
+            QGuiApplication.styleHints().colorSchemeChanged.connect(
+                lambda _s: self._apply_theme())
+        except Exception:
+            pass
 
         self.sf: SoundFont = None
         self.session: EditSession = None
@@ -144,6 +109,15 @@ class MainWindow(QMainWindow):
         self._midi_in = None
         self.ab_mode = "edited"   # A=original / B=edited
         self.favorites = set()    # {(bank, patch)} 当前文件
+        self._collapsed_banks = set()
+        self.sustain_latched = False
+        self.sustain_space = False
+        self._sustained_keys = set()
+        self.bend_semitones = 0.0
+        self._sample_slot = None
+        self._playhead_timer = QTimer(self)
+        self._playhead_timer.setInterval(30)
+        self._playhead_timer.timeout.connect(self._tick_playhead)
 
         # 播放池：32 复音，超出抢最旧（voice stealing）
         self._players = []
@@ -159,6 +133,7 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_ui()
+        self._build_history_dock()
         self.setStatusBar(QStatusBar())
         self._update_status(tr("status_drop_hint"))
         if initial_path:
@@ -182,6 +157,40 @@ class MainWindow(QMainWindow):
             if os.path.isfile(path):
                 return os.path.normpath(path)
         return None
+
+    # ---------- 主题 ----------
+    def _system_is_dark(self):
+        try:
+            from PySide6.QtCore import Qt as _Qt
+            return (QGuiApplication.styleHints().colorScheme()
+                    == _Qt.ColorScheme.Dark)
+        except Exception:
+            return False
+
+    def _apply_theme(self):
+        if self.theme_mode == "dark":
+            name = "dark"
+        elif self.theme_mode == "light":
+            name = "light"
+        else:
+            name = "dark" if self._system_is_dark() else "light"
+        pal = set_theme(name)
+        self.setStyleSheet(build_style(pal))
+        for widget in (getattr(self, "piano", None),
+                       getattr(self, "waveform", None),
+                       getattr(self, "roll", None)):
+            if widget is not None:
+                widget.update()
+        if getattr(self, "preset_tree", None) is not None and self.sf:
+            self._refresh_preset_table()
+
+    def _set_theme_mode(self, mode):
+        self.theme_mode = mode
+        self.settings.setValue("theme", mode)
+        self.settings.sync()
+        for m, action in self.theme_actions.items():
+            action.setChecked(m == mode)
+        self._apply_theme()
 
     def _build_menu(self):
         self.menus = {}
@@ -222,6 +231,31 @@ class MainWindow(QMainWindow):
         menu_edit.addActions([self.action_undo, self.action_redo])
         self.actions["act_undo"] = self.action_undo
         self.actions["act_redo"] = self.action_redo
+        menu_edit.addSeparator()
+        self.action_history = QAction(tr("act_history"), self)
+        self.action_history.setCheckable(True)
+        self.action_history.triggered.connect(
+            lambda checked: self.history_dock.setVisible(checked))
+        menu_edit.addAction(self.action_history)
+        self.actions["act_history"] = self.action_history
+
+        menu_view = self.menuBar().addMenu(tr("menu_view"))
+        self.menus["view"] = menu_view
+        menu_theme = menu_view.addMenu(tr("menu_theme"))
+        self.menus["theme"] = menu_theme
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.theme_actions = {}
+        for mode, key in (("system", "theme_system"), ("light", "theme_light"),
+                          ("dark", "theme_dark")):
+            action = QAction(tr(key), self)
+            action.setCheckable(True)
+            action.setChecked(mode == self.theme_mode)
+            action.triggered.connect(
+                lambda _c=False, m=mode: self._set_theme_mode(m))
+            theme_group.addAction(action)
+            menu_theme.addAction(action)
+            self.theme_actions[mode] = action
 
         menu_tools = self.menuBar().addMenu(tr("menu_tools"))
         self.menus["tools"] = menu_tools
@@ -285,7 +319,7 @@ class MainWindow(QMainWindow):
                                   tr("sort_key_range")])
         self.sort_combo.setCurrentIndex(sort_index)
         self.sort_combo.blockSignals(False)
-        self.preset_table.setHorizontalHeaderLabels(
+        self.preset_tree.setHeaderLabels(
             ["Bank", "Patch", tr("col_name"), tr("col_keys")])
         for key, btn in self.preset_btns.items():
             btn.setText(tr(key))
@@ -327,6 +361,19 @@ class MainWindow(QMainWindow):
         self.ab_label.setText(tr("ab_label"))
         self.ab_original_btn.setText(tr("ab_original"))
         self.ab_edited_btn.setText(tr("ab_edited"))
+        for mode, action in self.theme_actions.items():
+            action.setText(tr(f"theme_{mode}"))
+        self.sustain_btn.setText(tr("sustain"))
+        self.bend_label.setText(tr("pitch_bend"))
+        self.export_midi_btn.setText(tr("export_midi"))
+        self.batch_zone_btn.setText(tr("batch_edit_btn"))
+        self.wave_zoom_in_btn.setText(tr("wave_zoom_in"))
+        self.wave_zoom_out_btn.setText(tr("wave_zoom_out"))
+        self.wave_fit_btn.setText(tr("wave_zoom_fit"))
+        self.wave_hint.setText(tr("wave_hint"))
+        self.history_dock.setWindowTitle(tr("history_title"))
+        self.history_hint.setText(tr("history_hint"))
+        self._refresh_history()
 
     def _build_ui(self):
         central = QWidget()
@@ -364,20 +411,26 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.sort_combo)
         left_layout.addLayout(search_row)
 
-        self.preset_table = QTableWidget(0, 4)
-        self.preset_table.setHorizontalHeaderLabels(["Bank", "Patch", tr("col_name"), tr("col_keys")])
-        self.preset_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.preset_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.preset_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.preset_table.verticalHeader().hide()
-        header_view = self.preset_table.horizontalHeader()
+        self.preset_tree = QTreeWidget()
+        self.preset_tree.setColumnCount(4)
+        self.preset_tree.setHeaderLabels(["Bank", "Patch", tr("col_name"), tr("col_keys")])
+        self.preset_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.preset_tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.preset_tree.setRootIsDecorated(True)
+        self.preset_tree.setIndentation(14)
+        header_view = self.preset_tree.header()
         header_view.setSectionResizeMode(2, QHeaderView.Stretch)
-        for col in (0, 1, 3):
-            header_view.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        self.preset_table.itemSelectionChanged.connect(self._on_preset_selected)
-        self.preset_table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.preset_table.customContextMenuRequested.connect(self._preset_context_menu)
-        left_layout.addWidget(self.preset_table, 1)
+        for col, width in ((0, 46), (1, 48), (3, 62)):
+            header_view.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.preset_tree.setColumnWidth(col, width)
+        self.preset_tree.itemSelectionChanged.connect(self._on_preset_selected)
+        self.preset_tree.itemCollapsed.connect(
+            lambda item: self._collapsed_banks.add(item.data(0, Qt.UserRole + 1)))
+        self.preset_tree.itemExpanded.connect(
+            lambda item: self._collapsed_banks.discard(item.data(0, Qt.UserRole + 1)))
+        self.preset_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.preset_tree.customContextMenuRequested.connect(self._preset_context_menu)
+        left_layout.addWidget(self.preset_tree, 1)
 
         preset_btns = QHBoxLayout()
         self.preset_btns = {}
@@ -448,6 +501,22 @@ class MainWindow(QMainWindow):
         vel_row.addWidget(self.ab_label)
         vel_row.addWidget(self.ab_original_btn)
         vel_row.addWidget(self.ab_edited_btn)
+        self.sustain_btn = QPushButton(tr("sustain"))
+        self.sustain_btn.setCheckable(True)
+        self.sustain_btn.setToolTip(tr("sustain_hint"))
+        self.sustain_btn.toggled.connect(self._set_sustain_latched)
+        vel_row.addWidget(self.sustain_btn)
+        self.bend_label = QLabel(tr("pitch_bend"))
+        self.bend_label.setObjectName("muted")
+        self.bend_slider = QSlider(Qt.Horizontal)
+        self.bend_slider.setRange(-100, 100)
+        self.bend_slider.setValue(0)
+        self.bend_slider.setFixedWidth(110)
+        self.bend_slider.valueChanged.connect(self._set_bend)
+        self.bend_slider.sliderReleased.connect(
+            lambda: self.bend_slider.setValue(0))
+        vel_row.addWidget(self.bend_label)
+        vel_row.addWidget(self.bend_slider)
         vel_row.addWidget(self.piano_hint)
         bottom_layout.addLayout(vel_row)
         self.piano = PianoWidget()
@@ -463,6 +532,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         self.detail_tree = QTreeWidget()
+        self.detail_tree.setSelectionMode(
+            QAbstractItemView.ExtendedSelection)
         self.detail_tree.setHeaderLabels([tr("col_item"), tr("col_value")])
         self.detail_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         layout.addWidget(self.detail_tree, 1)
@@ -470,6 +541,9 @@ class MainWindow(QMainWindow):
         self.edit_zone_btn = QPushButton(tr("edit_zone_btn"))
         self.edit_zone_btn.clicked.connect(self._edit_zone)
         zone_btns.addWidget(self.edit_zone_btn)
+        self.batch_zone_btn = QPushButton(tr("batch_edit_btn"))
+        self.batch_zone_btn.clicked.connect(self._batch_edit_zones)
+        zone_btns.addWidget(self.batch_zone_btn)
         zone_btns.addStretch(1)
         layout.addLayout(zone_btns)
         page = QWidget()
@@ -487,6 +561,21 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.sample_list, 1)
         self.waveform = WaveformWidget()
         layout.addWidget(self.waveform)
+        zoom_row = QHBoxLayout()
+        self.wave_zoom_in_btn = QPushButton(tr("wave_zoom_in"))
+        self.wave_zoom_in_btn.clicked.connect(lambda: self.waveform.zoom(1.6))
+        self.wave_zoom_out_btn = QPushButton(tr("wave_zoom_out"))
+        self.wave_zoom_out_btn.clicked.connect(lambda: self.waveform.zoom(0.625))
+        self.wave_fit_btn = QPushButton(tr("wave_zoom_fit"))
+        self.wave_fit_btn.clicked.connect(self.waveform.zoom_fit)
+        self.wave_hint = QLabel(tr("wave_hint"))
+        self.wave_hint.setObjectName("muted")
+        zoom_row.addWidget(self.wave_zoom_in_btn)
+        zoom_row.addWidget(self.wave_zoom_out_btn)
+        zoom_row.addWidget(self.wave_fit_btn)
+        zoom_row.addWidget(self.wave_hint)
+        zoom_row.addStretch(1)
+        layout.addLayout(zoom_row)
         btns = QHBoxLayout()
         self.play_sample_btn = QPushButton(tr("play_sample"))
         self.play_sample_btn.clicked.connect(self._play_sample)
@@ -518,6 +607,8 @@ class MainWindow(QMainWindow):
         self.import_midi_btn.clicked.connect(self._import_midi)
         self.clear_roll_btn = QPushButton(tr("clear"))
         self.clear_roll_btn.clicked.connect(self._clear_roll)
+        self.export_midi_btn = QPushButton(tr("export_midi"))
+        self.export_midi_btn.clicked.connect(self._export_midi)
         bpm_label = QLabel("BPM")
         bpm_label.setObjectName("muted")
         self.bpm_spin = QSpinBox()
@@ -536,6 +627,7 @@ class MainWindow(QMainWindow):
         self.roll_hint.setObjectName("muted")
         controls.addWidget(self.roll_play_btn)
         controls.addWidget(self.import_midi_btn)
+        controls.addWidget(self.export_midi_btn)
         controls.addWidget(self.clear_roll_btn)
         controls.addWidget(bpm_label)
         controls.addWidget(self.bpm_spin)
@@ -609,6 +701,7 @@ class MainWindow(QMainWindow):
         self._refresh_preset_table()
         self._refresh_sample_list()
         self._refresh_title()
+        self._refresh_history()
         if sf.warnings:
             self._update_status(tr("opened_with_warnings",
                                    warnings="; ".join(sf.warnings[:3])))
@@ -650,24 +743,57 @@ class MainWindow(QMainWindow):
 
     def _refresh_preset_table(self):
         presets = self._visible_presets()
-        self.preset_table.setRowCount(len(presets))
-        for row, p in enumerate(presets):
-            lo, hi = self.sf.preset_key_range(p)
-            star = "★ " if (p.bank, p.patch) in self.favorites else ""
-            values = [str(p.bank), str(p.patch), star + p.name, f"{lo}–{hi}"]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setData(Qt.UserRole, id(p))
-                if col != 2:
-                    item.setTextAlignment(Qt.AlignCenter)
-                self.preset_table.setItem(row, col, item)
         self._visible = presets
+        searching = bool(self.search_edit.text().strip()) or \
+            self.fav_only_check.isChecked()
+        groups = {}
+        for preset in presets:
+            groups.setdefault(preset.bank, []).append(preset)
+        # 记住当前选中，刷新后恢复
+        current_id = id(self.current_preset) if self.current_preset else None
+        self.preset_tree.blockSignals(True)
+        self.preset_tree.clear()
+        pal = palette()
+        group_font = QFont()
+        group_font.setBold(True)
+        for bank in sorted(groups):
+            members = groups[bank]
+            if bank == 0:
+                label = tr("bank_melodic", bank=bank, n=len(members))
+            elif bank >= 128:
+                label = tr("bank_drums", bank=bank, n=len(members))
+            else:
+                label = tr("bank_other", bank=bank, n=len(members))
+            group_item = QTreeWidgetItem([label, "", "", ""])
+            group_item.setFont(0, group_font)
+            group_item.setBackground(0, QBrush(QColor(pal["group_bg"])))
+            group_item.setData(0, Qt.UserRole + 1, bank)
+            self.preset_tree.addTopLevelItem(group_item)
+            group_item.setFirstColumnSpanned(True)
+            for preset in members:
+                lo, hi = self.sf.preset_key_range(preset)
+                star = "★ " if (preset.bank, preset.patch) in self.favorites else ""
+                item = QTreeWidgetItem(
+                    [str(preset.bank), str(preset.patch),
+                     star + preset.name, f"{lo}–{hi}"])
+                item.setData(0, Qt.UserRole, id(preset))
+                for col in (0, 1, 3):
+                    item.setTextAlignment(col, Qt.AlignCenter)
+                group_item.addChild(item)
+                if id(preset) == current_id:
+                    item.setSelected(True)
+            group_item.setExpanded(searching or bank not in self._collapsed_banks)
+        self.preset_tree.blockSignals(False)
 
     def _selected_preset(self):
-        row = self.preset_table.currentRow()
-        if row < 0 or not hasattr(self, "_visible") or row >= len(self._visible):
-            return self.current_preset
-        return self._visible[row]
+        item = self.preset_tree.currentItem()
+        if item is not None:
+            pid = item.data(0, Qt.UserRole)
+            if pid is not None:
+                for preset in getattr(self, "_visible", []):
+                    if id(preset) == pid:
+                        return preset
+        return self.current_preset
 
     def _on_preset_selected(self):
         preset = self._selected_preset()
@@ -756,7 +882,34 @@ class MainWindow(QMainWindow):
         if not self.sf or row < 0:
             return
         sf = self.sf
-        self._render_async(lambda: render_sample(sf, row))
+        sh = sf.samples[row]
+        self._sample_len = sh.length
+        self._sample_rate = sh.sample_rate or 44100
+
+        def play(wav, _k):
+            self._sample_slot = self._play_wav(wav, None)
+            self.waveform.set_playhead(0)
+            self._playhead_timer.start()
+
+        task = _RenderTask(lambda: render_sample(sf, row))
+        task.signals.done.connect(play)
+        self._thread_pool.start(task)
+
+    def _tick_playhead(self):
+        slot = self._sample_slot
+        if slot is None:
+            self._playhead_timer.stop()
+            return
+        player = slot["player"]
+        if player.playbackState() != QMediaPlayer.PlayingState:
+            self._playhead_timer.stop()
+            self.waveform.set_playhead(None)
+            self._sample_slot = None
+            return
+        pos_ms = player.position()
+        sample_pos = int(pos_ms / 1000.0 * getattr(self, "_sample_rate", 44100))
+        self.waveform.set_playhead(
+            min(sample_pos, getattr(self, "_sample_len", sample_pos)))
 
     # ---------- 试音 ----------
     def _play_wav(self, wav_bytes: bytes, key: int = None):
@@ -811,6 +964,7 @@ class MainWindow(QMainWindow):
             self._update_status(tr("select_preset_first"))
             return
         vel = self.velocity if vel is None else vel
+        self._sustained_keys.discard(key)
         sf, preset, use_fluid = self._audition()
         if use_fluid:
             if self.current_preset:
@@ -818,22 +972,58 @@ class MainWindow(QMainWindow):
                                           self.current_preset.patch)
             self.fluid.note_on(key, vel)
             return
-        cached = note_cache.get(sf, preset, key, vel, 2.5, 1.8)
+        bend = self.bend_semitones
+        cached = note_cache.get(sf, preset, key, vel, 2.5, 1.8, bend)
         if cached is not None:
             self._play_wav(cached, key)
         else:
             self._render_async(
                 lambda: render_note(sf, preset, key, vel,
-                                    duration=2.5, release_at=1.8), key)
+                                    duration=2.5, release_at=1.8,
+                                    bend_semitones=bend), key)
+
+    def _sustain_active(self):
+        return self.sustain_latched or self.sustain_space
 
     def _note_off(self, key: int):
+        if self._sustain_active():
+            self._sustained_keys.add(key)
+            return
         if self.fluid.available:
             self.fluid.note_off(key)
         self._stop_key(key)
 
+    def _release_sustain(self):
+        if self._sustain_active():
+            return
+        for key in list(self._sustained_keys):
+            if self.fluid.available:
+                self.fluid.note_off(key)
+            self._stop_key(key)
+        self._sustained_keys.clear()
+
+    def _set_sustain_latched(self, on):
+        self.sustain_latched = bool(on)
+        if self.fluid.available:
+            self.fluid.sustain(self._sustain_active())
+        if not on:
+            self._release_sustain()
+
+    def _set_bend(self, value):
+        # 滑杆 -100..100 -> ±2 半音
+        self.bend_semitones = value / 50.0
+        if self.fluid.available:
+            self.fluid.pitch_bend(int(value / 100.0 * 8191))
+
     def keyPressEvent(self, event):
         if event.isAutoRepeat() or isinstance(self.focusWidget(), QLineEdit):
             return super().keyPressEvent(event)
+        if event.key() == Qt.Key_Space:
+            self.sustain_space = True
+            self.sustain_btn.setChecked(True)
+            if self.fluid.available:
+                self.fluid.sustain(True)
+            return
         key = KEY_MAP.get(event.text().lower())
         if key is not None:
             self.piano.press(key)
@@ -843,6 +1033,14 @@ class MainWindow(QMainWindow):
     def keyReleaseEvent(self, event):
         if event.isAutoRepeat():
             return super().keyReleaseEvent(event)
+        if event.key() == Qt.Key_Space:
+            self.sustain_space = False
+            if not self.sustain_latched:
+                self.sustain_btn.setChecked(False)
+            if self.fluid.available:
+                self.fluid.sustain(self._sustain_active())
+            self._release_sustain()
+            return
         key = KEY_MAP.get(event.text().lower())
         if key is not None:
             self.piano.release(key)
@@ -870,8 +1068,28 @@ class MainWindow(QMainWindow):
         notes = [n for n in self.roll.notes_seconds()
                  if n[0] < self.roll.loop_beats * 60.0 / self.roll.bpm]
         sf, preset, _use_fluid = self._audition()
+        bend = self.bend_semitones
         self._render_async(
-            lambda: render_notes(sf, preset, notes, tail=0.3), -2)
+            lambda: render_notes(sf, preset, notes, tail=0.3,
+                                 bend_semitones=bend), -2)
+
+    def _export_midi(self):
+        notes = self.roll.notes_seconds()
+        if not notes:
+            self._update_status(tr("roll_empty"))
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("dlg_export_midi"), "piano-roll.mid", tr("filter_midi"))
+        if not path:
+            return
+        if not path.lower().endswith((".mid", ".midi")):
+            path += ".mid"
+        try:
+            count = write_midi_file(path, notes, bpm=self.roll.bpm)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("export_failed"), str(exc))
+            return
+        self._update_status(tr("midi_exported", n=count, path=path))
 
     def _import_midi(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -893,13 +1111,77 @@ class MainWindow(QMainWindow):
         self.roll.selected = None
         self.roll.update()
 
+    # ---------- 撤销历史面板 ----------
+    def _build_history_dock(self):
+        self.history_dock = QDockWidget(tr("history_title"), self)
+        self.history_dock.setAllowedAreas(Qt.RightDockWidgetArea)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        self.history_hint = QLabel(tr("history_hint"))
+        self.history_hint.setObjectName("muted")
+        self.history_list = QListWidget()
+        self.history_list.itemClicked.connect(self._history_clicked)
+        layout.addWidget(self.history_hint)
+        layout.addWidget(self.history_list, 1)
+        self.history_dock.setWidget(page)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.history_dock)
+        self.history_dock.hide()
+        self.history_dock.visibilityChanged.connect(
+            lambda visible: self.action_history.setChecked(visible))
+        self._refresh_history()
+
+    def _refresh_history(self):
+        if not hasattr(self, "history_list"):
+            return
+        self.history_list.clear()
+        if not self.session:
+            item = QListWidgetItem(tr("history_empty"))
+            item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+            self.history_list.addItem(item)
+            return
+        labels, current = self.session.history()
+        pal = palette()
+        for i, label in enumerate(labels):
+            item = QListWidgetItem(f"{i}. {label}")
+            item.setData(Qt.UserRole, i)
+            if i == current:
+                font = QFont()
+                font.setBold(True)
+                item.setFont(font)
+                item.setBackground(QBrush(QColor(pal["accent_soft"])))
+            elif i > current:
+                item.setForeground(QBrush(QColor(pal["muted"])))
+            self.history_list.addItem(item)
+        self.history_list.setCurrentRow(current)
+
+    def _history_clicked(self, item):
+        index = item.data(Qt.UserRole)
+        if index is None or not self.session:
+            return
+        if self.session.jump_to(index):
+            self._after_edit()
+
     # ---------- 编辑 ----------
     def _after_edit(self):
         note_cache.clear()
+        # 撤销/历史跳转恢复的是快照副本，按 Bank/Patch 重新绑定当前预设
+        if self.sf and self.current_preset is not None:
+            cur = self.current_preset
+            match = None
+            for cand in self.sf.presets:
+                if cand is cur:
+                    match = cand
+                    break
+                if (cand.bank, cand.patch) == (cur.bank, cur.patch):
+                    match = match or cand
+            self.current_preset = match
         self._refresh_preset_table()
         self._refresh_sample_list()
         self._refresh_detail()
         self._refresh_title()
+        self._refresh_history()
 
     def _undo(self):
         if self.session and self.session.undo():
@@ -919,7 +1201,7 @@ class MainWindow(QMainWindow):
             action = QAction(tr(key), self)
             action.triggered.connect(slot)
             menu.addAction(action)
-        menu.exec(self.preset_table.viewport().mapToGlobal(pos))
+        menu.exec(self.preset_tree.viewport().mapToGlobal(pos))
 
     def _edit_preset(self):
         preset = self._selected_preset()
@@ -1054,6 +1336,82 @@ class MainWindow(QMainWindow):
             zone, attack=v["attack"], decay=v["decay"],
             sustain=v["sustain"], release=v["release"])
         self._after_edit()
+
+    def _selected_zones(self):
+        zones = []
+        for item in self.detail_tree.selectedItems():
+            data = item.data(0, Qt.UserRole)
+            if data:
+                inst_idx, zone_idx = data
+                if 0 <= inst_idx < len(self.sf.instruments):
+                    inst = self.sf.instruments[inst_idx]
+                    if 0 <= zone_idx < len(inst.zones):
+                        zones.append(inst.zones[zone_idx])
+        return zones
+
+    def _batch_edit_zones(self):
+        if not self.sf:
+            return
+        zones = self._selected_zones()
+        if not zones:
+            QMessageBox.information(self, tr("batch_edit_title"),
+                                    tr("batch_pick"))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("batch_edit_title"))
+        form = QFormLayout(dialog)
+        form.addRow(QLabel(tr("batch_count", n=len(zones))))
+        # (字段, 标签键, 最小, 最大, 是否支持绝对模式)
+        specs = [
+            ("attenuation", "batch_attenuation", -1440, 1440, True),
+            ("pan", "batch_pan", -500, 500, True),
+            ("fine_tune", "batch_fine", -99, 99, True),
+            ("coarse_tune", "batch_coarse", -120, 120, True),
+            ("key_lo", "batch_key_lo", -127, 127, False),
+            ("key_hi", "batch_key_hi", -127, 127, False),
+            ("vel_lo", "batch_vel_lo", -127, 127, False),
+            ("vel_hi", "batch_vel_hi", -127, 127, False),
+            ("root_key", "batch_root", -1, 127, False),
+        ]
+        rows = {}
+        for field, label_key, lo, hi, allow_abs in specs:
+            check = QCheckBox(tr(label_key))
+            mode = QComboBox()
+            mode.addItem(tr("batch_mode_delta"), "delta")
+            if allow_abs:
+                mode.addItem(tr("batch_mode_abs"), "abs")
+            elif field == "root_key":
+                mode.clear()
+                mode.addItem(tr("batch_mode_abs"), "abs")
+            spin = QSpinBox()
+            spin.setRange(lo, hi)
+            row = QHBoxLayout()
+            row.addWidget(mode)
+            row.addWidget(spin)
+            form.addRow(check, row)
+            rows[field] = (check, mode, spin)
+        btns = QHBoxLayout()
+        ok_btn = QPushButton(tr("btn_ok"))
+        ok_btn.setObjectName("primary")
+        ok_btn.clicked.connect(dialog.accept)
+        cancel_btn = QPushButton(tr("btn_cancel"))
+        cancel_btn.clicked.connect(dialog.reject)
+        btns.addStretch(1)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(ok_btn)
+        form.addRow(btns)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        changes = {}
+        for field, (check, mode, spin) in rows.items():
+            if check.isChecked():
+                changes[field] = (mode.currentData(), spin.value())
+        if not changes:
+            self._update_status(tr("batch_none"))
+            return
+        count = self.session.batch_edit_zones(zones, changes)
+        self._after_edit()
+        self._update_status(tr("batch_done", n=count))
 
     def _edit_sample(self):
         row = self.sample_list.currentRow()
