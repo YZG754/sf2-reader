@@ -7,9 +7,12 @@ from __future__ import annotations
 import ctypes
 import io
 import math
-import struct
+import os
+import sys
+import threading
 import wave
 from array import array
+from collections import OrderedDict
 
 from .model import (
     GEN_ATTACK_VOL_ENV, GEN_COARSE_TUNE, GEN_DECAY_VOL_ENV, GEN_DELAY_VOL_ENV,
@@ -143,90 +146,236 @@ def _render_voice(sf, sample_index, gens, key, vel, duration, release_at):
     release = max(0.01, _timecents_to_sec(gens.get(GEN_RELEASE_VOL_ENV, -12000)))
 
     total = int(duration * OUT_RATE)
-    out_l = array("f", bytes(4 * total))
-    out_r = array("f", bytes(4 * total))
+    # 包络分段预计算（列表推导比逐采样分支快得多）
+    env = _envelope(total, delay, attack, hold, decay, sustain,
+                    release_at, release)
+    audible = len(env)
+    if audible == 0:
+        return array("f"), array("f")
+    # 采样分段重采样：每段内位置单调，段界处理循环回绕
+    raw = [0.0] * audible
     pos = float(src_start)
-    env_level_at_release = None
-    for n in range(total):
-        t = n / OUT_RATE
-        # 包络
-        if t < delay:
-            env = 0.0
-        elif t < delay + attack:
-            env = (t - delay) / attack
-        elif t < delay + attack + hold:
-            env = 1.0
-        elif decay > 0 and t < delay + attack + hold + decay:
-            frac = (t - delay - attack - hold) / decay
-            env = 1.0 + (sustain - 1.0) * frac
-        else:
-            env = sustain
-        if release_at is not None and t >= release_at:
-            if env_level_at_release is None:
-                env_level_at_release = env
-            rt = (t - release_at) / release
-            if rt >= 1.0:
-                break
-            env = env_level_at_release * (1.0 - rt)
-        # 采样位置
-        if pos >= src_end:
-            if has_loop and (loop_mode == 1 or release_at is None or t < release_at):
+    n = 0
+    inv = 1.0 / 32768.0
+    data_len = len(data)
+    while n < audible:
+        limit = loop_end if has_loop else src_end
+        if pos >= limit or pos >= src_end:
+            looping = has_loop and (loop_mode == 1 or release_at is None
+                                    or n / OUT_RATE < release_at)
+            if looping and pos >= loop_end:
+                pos = loop_start + (pos - loop_end) % max(1, loop_end - loop_start)
+            elif looping and pos >= src_end and src_end >= loop_end:
                 pos = loop_start + (pos - loop_end) % max(1, loop_end - loop_start)
             else:
                 break
-        i = int(pos)
-        frac = pos - i
-        s0 = data[i] if i < len(data) else 0
-        s1 = data[i + 1] if i + 1 < len(data) else s0
-        sample = (s0 + (s1 - s0) * frac) / 32768.0
-        out_l[n] = sample * env * gain_l
-        out_r[n] = sample * env * gain_r
-        pos += step
-        if has_loop and pos >= loop_end and loop_mode == 1:
-            pos = loop_start + (pos - loop_end)
+            limit = loop_end
+        span_end = min(limit, src_end) if has_loop else src_end
+        if span_end <= pos:
+            break
+        count = int((span_end - pos) / step) + 1
+        count = min(count, audible - n)
+        if count <= 0:
+            break
+        base = pos
+        # 线性插值重采样（局部变量绑定，推导式内联）
+        seg = []
+        append = seg.append
+        d = data
+        dl = data_len
+        for i in range(count):
+            p = base + i * step
+            idx = int(p)
+            if idx >= dl:
+                append(0.0)
+            else:
+                frac = p - idx
+                s0 = d[idx]
+                s1 = d[idx + 1] if idx + 1 < dl else s0
+                append((s0 + (s1 - s0) * frac) * inv)
+        raw[n:n + count] = seg
+        n += count
+        pos = base + count * step
+    out_l = array("f", [s * e * gain_l for s, e in zip(raw, env)])
+    out_r = array("f", [s * e * gain_r for s, e in zip(raw, env)])
     return out_l, out_r
 
 
-def render_note(sf: SoundFont, preset: Preset, key: int, vel: int = 100,
-                duration: float = 2.0, release_at: float = None) -> bytes:
-    """渲染一个音符为 WAV 字节（立体声 44.1kHz 16 位）。"""
-    voices = find_voices(sf, preset, key, vel)
-    total = int(duration * OUT_RATE)
-    mix_l = array("f", bytes(4 * total))
-    mix_r = array("f", bytes(4 * total))
+def _envelope(total, delay, attack, hold, decay, sustain, release_at, release):
+    """音量包络数组；释音结束后截断（返回长度 <= total）。"""
+    rate = OUT_RATE
+    end = total
+    if release_at is not None:
+        end = min(total, int((release_at + release) * rate) + 1)
+    env = [0.0] * end
+    d_n = int(delay * rate)
+    a_n = max(1, int(attack * rate))
+    h_n = int(hold * rate)
+    dec_n = int(decay * rate) if decay > 0 else 0
+    # 起音
+    lo, hi = d_n, min(end, d_n + a_n)
+    if hi > lo:
+        inv = 1.0 / a_n
+        env[lo:hi] = [(i - d_n) * inv for i in range(lo, hi)]
+    # 保持
+    lo, hi = d_n + a_n, min(end, d_n + a_n + h_n)
+    if hi > lo:
+        env[lo:hi] = [1.0] * (hi - lo)
+    # 衰减到延音
+    lo = d_n + a_n + h_n
+    hi = min(end, lo + dec_n)
+    if dec_n and hi > lo:
+        span = sustain - 1.0
+        env[lo:hi] = [1.0 + span * ((i - lo) / dec_n) for i in range(lo, hi)]
+    # 延音
+    lo = d_n + a_n + h_n + dec_n
+    if end > lo:
+        env[lo:end] = [sustain] * (end - lo)
+    # 释音：从释音时刻电平线性落到 0
+    if release_at is not None:
+        r_n = int(release_at * rate)
+        if r_n < end:
+            level = env[r_n]
+            rel_n = max(1, int(release * rate))
+            env[r_n:end] = [level * max(0.0, 1.0 - (i - r_n) / rel_n)
+                            for i in range(r_n, end)]
+    return env
+
+
+MAX_VOICES = 32          # 复音上限，超出抢最旧的声部
+_VEL_BUCKET = 8          # 力度分桶宽度（缓存键），听感差异可忽略
+
+
+def _vel_bucket(vel: int) -> int:
+    return min(127, (max(1, vel) // _VEL_BUCKET) * _VEL_BUCKET + _VEL_BUCKET // 2)
+
+
+class NoteCache:
+    """预设+键位+力度桶 -> WAV 字节的 LRU 缓存。重复弹同一音直接命中，
+    不再重渲染。编辑/换文件时由调用方 clear()。线程安全。"""
+
+    def __init__(self, max_entries: int = 256, max_bytes: int = 64 * 1024 * 1024):
+        self._cache: OrderedDict = OrderedDict()
+        self._bytes = 0
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def _key(self, sf, preset, key, vel, duration, release_at):
+        return (sf.path, sf.file_size, id(preset), preset.bank, preset.patch,
+                key, _vel_bucket(vel), round(duration, 3),
+                None if release_at is None else round(release_at, 3))
+
+    def get(self, sf, preset, key, vel, duration, release_at):
+        k = self._key(sf, preset, key, vel, duration, release_at)
+        with self._lock:
+            wav = self._cache.get(k)
+            if wav is not None:
+                self._cache.move_to_end(k)
+                self.hits += 1
+            else:
+                self.misses += 1
+            return wav
+
+    def put(self, sf, preset, key, vel, duration, release_at, wav):
+        k = self._key(sf, preset, key, vel, duration, release_at)
+        with self._lock:
+            old = self._cache.pop(k, None)
+            if old is not None:
+                self._bytes -= len(old)
+            self._cache[k] = wav
+            self._bytes += len(wav)
+            while (len(self._cache) > self.max_entries
+                   or self._bytes > self.max_bytes) and self._cache:
+                _k, evicted = self._cache.popitem(last=False)
+                self._bytes -= len(evicted)
+
+    def clear(self):
+        with self._lock:
+            self._cache.clear()
+            self._bytes = 0
+
+    def __len__(self):
+        with self._lock:
+            return len(self._cache)
+
+
+note_cache = NoteCache()
+
+
+def _mix_voices(sf, preset, key, vel, duration, release_at, total):
+    voices = find_voices(sf, preset, key, vel)[:MAX_VOICES]
+    mix_l = [0.0] * total
+    mix_r = [0.0] * total
     for sample_index, gens in voices:
-        rendered = _render_voice(sf, sample_index, gens, key, vel, duration, release_at)
+        rendered = _render_voice(sf, sample_index, gens, key, vel,
+                                 duration, release_at)
         if rendered is None:
             continue
         vl, vr = rendered
-        for n in range(total):
-            mix_l[n] += vl[n]
-            mix_r[n] += vr[n]
-    return _mix_to_wav(mix_l, mix_r)
+        n = min(total, len(vl))
+        mix_l[:n] = [a + b for a, b in zip(mix_l, vl)]
+        mix_r[:n] = [a + b for a, b in zip(mix_r, vr)]
+    return mix_l, mix_r
+
+
+def render_note(sf: SoundFont, preset: Preset, key: int, vel: int = 100,
+                duration: float = 2.0, release_at: float = None,
+                use_cache: bool = True) -> bytes:
+    """渲染一个音符为 WAV 字节（立体声 44.1kHz 16 位）。默认走缓存：
+    同预设/键位/力度桶重复弹奏直接返回，不重渲染。"""
+    if use_cache:
+        cached = note_cache.get(sf, preset, key, vel, duration, release_at)
+        if cached is not None:
+            return cached
+    total = int(duration * OUT_RATE)
+    mix_l, mix_r = _mix_voices(sf, preset, key, _vel_bucket(vel),
+                               duration, release_at, total)
+    wav = _mix_to_wav(mix_l, mix_r)
+    if use_cache:
+        note_cache.put(sf, preset, key, vel, duration, release_at, wav)
+    return wav
+
+
+def _steal_voices(notes: list, max_voices: int = MAX_VOICES) -> list:
+    """复音上限：同时发声超过上限时，截断最旧的音符（voice stealing）。"""
+    ordered = sorted(notes, key=lambda n: n[0])
+    result = []
+    active = []  # result 中的下标，按开始时间排序
+    for start, key, vel, dur in ordered:
+        active = [i for i in active if result[i][0] + result[i][3] > start]
+        while len(active) >= max_voices:
+            oldest = active.pop(0)
+            s, k, v, _d = result[oldest]
+            result[oldest] = (s, k, v, max(0.01, start - s))
+        result.append((start, key, vel, dur))
+        active.append(len(result) - 1)
+    return result
 
 
 def render_notes(sf: SoundFont, preset: Preset, notes: list,
                  tail: float = 0.5) -> bytes:
-    """notes: [(start_sec, key, vel, dur_sec)]，渲染成一段 WAV（钢琴卷帘用）。"""
+    """notes: [(start_sec, key, vel, dur_sec)]，渲染成一段 WAV（钢琴卷帘用）。
+    同时发声上限 MAX_VOICES，超出抢最旧声部。"""
     if not notes:
-        return _mix_to_wav(array("f"), array("f"))
+        return _mix_to_wav([], [])
+    notes = _steal_voices(notes)
     end = max(s + d for s, _k, _v, d in notes) + tail
     total = int(end * OUT_RATE)
-    mix_l = array("f", bytes(4 * total))
-    mix_r = array("f", bytes(4 * total))
+    mix_l = [0.0] * total
+    mix_r = [0.0] * total
     for start, key, vel, dur in notes:
-        voices = find_voices(sf, preset, key, vel)
         offset = int(start * OUT_RATE)
-        for sample_index, gens in voices:
-            rendered = _render_voice(sf, sample_index, gens, key, vel,
-                                     dur + tail, release_at=dur)
-            if rendered is None:
-                continue
-            vl, vr = rendered
-            for n in range(len(vl)):
-                if offset + n < total:
-                    mix_l[offset + n] += vl[n]
-                    mix_r[offset + n] += vr[n]
+        span = min(total - offset, int((dur + tail) * OUT_RATE))
+        if span <= 0:
+            continue
+        vl, vr = _mix_voices(sf, preset, key, vel, dur + tail, dur, span)
+        seg_l = mix_l[offset:offset + span]
+        seg_r = mix_r[offset:offset + span]
+        mix_l[offset:offset + span] = [a + b for a, b in zip(seg_l, vl)]
+        mix_r[offset:offset + span] = [a + b for a, b in zip(seg_r, vr)]
     return _mix_to_wav(mix_l, mix_r)
 
 
@@ -244,34 +393,80 @@ def render_sample(sf: SoundFont, sample_index: int) -> bytes:
 
 
 def _mix_to_wav(mix_l, mix_r) -> bytes:
-    frames = bytearray()
+    n = min(len(mix_l), len(mix_r))
     peak = 0.0
-    for v in mix_l:
-        peak = max(peak, abs(v))
-    for v in mix_r:
-        peak = max(peak, abs(v))
-    scale = 0.95 / peak if peak > 0.95 else 1.0
-    for l, r in zip(mix_l, mix_r):
-        frames += struct.pack(
-            "<hh",
-            max(-32768, min(32767, int(l * scale * 32767))),
-            max(-32768, min(32767, int(r * scale * 32767))))
+    if n:
+        peak = max(max(map(abs, mix_l[:n])), max(map(abs, mix_r[:n])))
+    scale = (0.95 / peak if peak > 0.95 else 1.0) * 32767.0
+    frames = array("h", bytes(4 * n))
+    frames[0::2] = array("h", [max(-32768, min(32767, int(v * scale)))
+                               for v in mix_l[:n]])
+    frames[1::2] = array("h", [max(-32768, min(32767, int(v * scale)))
+                               for v in mix_r[:n]])
+    if sys.byteorder == "big":
+        frames.byteswap()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(OUT_RATE)
-        wf.writeframes(bytes(frames))
+        wf.writeframes(frames.tobytes())
     return buf.getvalue()
 
 
-# ---------- FluidSynth（可选） ----------
+# ---------- FluidSynth（Windows 包内附，源码运行可选） ----------
 class FluidSynth:
-    """通过 ctypes 调用系统 FluidSynth 库。找不到库时 available=False，
-    调用方应回退到纯 Python 合成。"""
+    """通过 ctypes 调用 FluidSynth 库。优先找随包分发的 DLL
+    （exe 同目录 / _MEIPASS / fluidsynth 子目录），找不到再找系统库。
+    都没有时 available=False，调用方回退到纯 Python 合成。"""
 
-    _LIB_NAMES = ("fluidsynth", "libfluidsynth.so.3", "libfluidsynth.so",
-                  "libfluidsynth.dylib", "fluidsynth.dll", "libfluidsynth-3.dll")
+    _LIB_NAMES = ("libfluidsynth-3.dll", "fluidsynth.dll", "libfluidsynth.dll",
+                  "libfluidsynth.so.3", "libfluidsynth.so",
+                  "libfluidsynth.dylib", "fluidsynth")
+
+    @staticmethod
+    def _bundled_dirs():
+        dirs = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs += [meipass, os.path.join(meipass, "fluidsynth")]
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        dirs += [exe_dir, os.path.join(exe_dir, "fluidsynth"),
+                 os.path.join(exe_dir, "_internal"),
+                 os.path.join(exe_dir, "_internal", "fluidsynth")]
+        pkg_dir = os.path.dirname(os.path.abspath(__file__))
+        dirs += [os.path.join(pkg_dir, "..", "fluidsynth"),
+                 os.path.join(os.getcwd(), "fluidsynth")]
+        seen, out = set(), []
+        for d in dirs:
+            d = os.path.normpath(d)
+            if d not in seen:
+                seen.add(d)
+                out.append(d)
+        return out
+
+    def _load_library(self):
+        # 1) 随包 DLL（Windows 安装包内附 FluidSynth 官方二进制）
+        for directory in self._bundled_dirs():
+            for name in self._LIB_NAMES:
+                path = os.path.join(directory, name)
+                if os.path.isfile(path):
+                    if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+                        try:
+                            os.add_dll_directory(directory)
+                        except OSError:
+                            pass
+                    try:
+                        return ctypes.CDLL(path)
+                    except OSError:
+                        continue
+        # 2) 系统库
+        for name in self._LIB_NAMES:
+            try:
+                return ctypes.CDLL(name)
+            except OSError:
+                continue
+        return None
 
     def __init__(self):
         self.lib = None
@@ -279,12 +474,7 @@ class FluidSynth:
         self.synth = None
         self.driver = None
         self.sfid = -1
-        for name in self._LIB_NAMES:
-            try:
-                self.lib = ctypes.CDLL(name)
-                break
-            except OSError:
-                continue
+        self.lib = self._load_library()
         if self.lib is None:
             return
         try:
@@ -293,8 +483,21 @@ class FluidSynth:
             lib.new_fluid_synth.restype = ctypes.c_void_p
             lib.new_fluid_audio_driver.restype = ctypes.c_void_p
             self.settings = lib.new_fluid_settings()
+            # 低延迟 + 足够复音：小周期、256 声部
+            try:
+                lib.fluid_settings_setint(self.settings,
+                                          b"audio.period-size", 512)
+                lib.fluid_settings_setint(self.settings,
+                                          b"synth.polyphony", 256)
+                lib.fluid_settings_setnum(self.settings,
+                                          b"synth.sample-rate",
+                                          ctypes.c_double(OUT_RATE))
+            except Exception:
+                pass
             self.synth = lib.new_fluid_synth(self.settings)
             self.driver = lib.new_fluid_audio_driver(self.settings, self.synth)
+            if self.driver is None:  # 无音频设备时仍保留 synth（静默）
+                pass
         except Exception:
             self.lib = None
 

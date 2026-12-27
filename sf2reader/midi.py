@@ -2,6 +2,7 @@
 外接 MIDI 键盘输入走可选的 mido/rtmidi（见 gui）。"""
 from __future__ import annotations
 
+from .i18n import tr
 import struct
 
 
@@ -22,11 +23,11 @@ def parse_midi_file(path: str) -> dict:
     with open(path, "rb") as fh:
         data = fh.read()
     if len(data) < 14 or data[0:4] != b"MThd":
-        raise ValueError("不是标准 MIDI 文件（缺少 MThd）")
+        raise ValueError(tr("midi_not_standard"))
     header_len = struct.unpack_from(">I", data, 4)[0]
     _fmt, n_tracks, division = struct.unpack_from(">HHH", data, 8)
     if division & 0x8000:
-        raise ValueError("不支持 SMPTE 时间码的 MIDI 文件")
+        raise ValueError(tr("midi_smpte"))
     ticks_per_beat = division or 480
     pos = 8 + header_len
 

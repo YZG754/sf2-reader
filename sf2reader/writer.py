@@ -98,8 +98,12 @@ def save_soundfont(sf: SoundFont, out_path: str, backup: bool = False) -> str:
     out_path = os.path.abspath(out_path)
     info = _build_info(sf)
     pdta = _build_pdta(sf)
-    smpl_size = sf._smpl_size
+    appended = sf.appended_smpl_bytes()
+    smpl_size = sf._smpl_size + len(appended)
     sm24_size = sf._sm24_size if sf.has_sm24 else 0
+    if sf.has_sm24 and appended:
+        # sm24 与 smpl 等长（每采样点 1 字节低位），新采样补零
+        sm24_size = max(sm24_size, smpl_size // 2)
     # sdta: LIST + 'sdta' + smpl 块头 + 数据(+填充) [+ sm24]
     sdta_body_size = 4 + 8 + smpl_size + (smpl_size & 1)
     if sf.has_sm24:
@@ -115,11 +119,15 @@ def save_soundfont(sf: SoundFont, out_path: str, backup: bool = False) -> str:
             out.write(b"LIST" + struct.pack("<I", sdta_body_size) + b"sdta")
             out.write(b"smpl" + struct.pack("<I", smpl_size))
             sf.copy_smpl_to(out)
+            if appended:
+                out.write(appended)
             if smpl_size & 1:
                 out.write(b"\x00")
             if sf.has_sm24:
                 out.write(b"sm24" + struct.pack("<I", sm24_size))
                 sf.copy_sm24_to(out)
+                if sm24_size > sf._sm24_size:
+                    out.write(b"\x00" * (sm24_size - sf._sm24_size))
                 if sm24_size & 1:
                     out.write(b"\x00")
             out.write(pdta)

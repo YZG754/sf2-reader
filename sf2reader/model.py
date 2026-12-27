@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+
+from .i18n import tr
 from dataclasses import dataclass, field
 
 # 生成器编号（SF2 规范）
@@ -101,7 +103,8 @@ class Generator:
         return cls(oper, lo | (hi << 8))
 
     def describe(self) -> str:
-        name = GEN_NAMES.get(self.oper, f"参数{self.oper}")
+        key = f"gen_{self.oper}"
+        name = tr(key) if key != tr(key) else tr("gen_unknown", n=self.oper)
         if self.oper in RANGE_GENS:
             return f"{name}: {self.lo}–{self.hi}"
         return f"{name}: {self.amount}"

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 
+from .i18n import tr
 from .model import (
-    GEN_FINE_TUNE, GEN_INITIAL_ATTENUATION, GEN_INSTRUMENT, GEN_KEY_RANGE, GEN_OVERRIDING_ROOT_KEY,
-    GEN_PAN, GEN_VEL_RANGE, Generator, Preset, Zone,
+    GEN_FINE_TUNE, GEN_INITIAL_ATTENUATION, GEN_INSTRUMENT, GEN_KEY_RANGE,
+    GEN_OVERRIDING_ROOT_KEY, GEN_PAN, GEN_SAMPLE_ID, GEN_SAMPLE_MODES,
+    GEN_VEL_RANGE, Generator, Instrument, Preset, SampleHeader, Zone,
 )
 from .parser import SoundFont
 
@@ -17,15 +19,25 @@ class EditSession:
         self._undo: list = []
         self._redo: list = []
         self.dirty = False
+        self._original = self._snapshot()
 
     # ---------- 快照 ----------
     def _snapshot(self):
         return (copy.deepcopy(self.sf.presets),
                 copy.deepcopy(self.sf.instruments),
-                copy.deepcopy(self.sf.samples))
+                copy.deepcopy(self.sf.samples),
+                {k: copy.copy(v) for k, v in self.sf.new_sample_data.items()})
 
     def _restore(self, snap) -> None:
-        self.sf.presets, self.sf.instruments, self.sf.samples = snap
+        (self.sf.presets, self.sf.instruments, self.sf.samples,
+         self.sf.new_sample_data) = snap
+
+    def original_snapshot(self):
+        """打开文件时的原始状态（A/B 对比的 A 侧）。"""
+        return self._original
+
+    def set_original(self) -> None:
+        self._original = self._snapshot()
 
     def _begin(self) -> None:
         self._undo.append(self._snapshot())
@@ -84,7 +96,7 @@ class EditSession:
     def copy_preset(self, preset: Preset) -> Preset:
         self._begin()
         new = copy.deepcopy(preset)
-        new.name = (preset.name + " 副本")[:20]
+        new.name = (preset.name + tr("copy_suffix"))[:20]
         # 找一个空闲 patch，避免直接重复
         used = {(p.bank, p.patch) for p in self.sf.presets}
         patch = preset.patch
@@ -98,9 +110,11 @@ class EditSession:
         self._begin()
         self.sf.presets = [p for p in self.sf.presets if p is not preset]
 
-    def new_preset(self, name: str = "新预设", bank: int = 0, patch: int = 0,
+    def new_preset(self, name: str = None, bank: int = 0, patch: int = 0,
                    instrument_index: int = 0) -> Preset:
         self._begin()
+        if name is None:
+            name = tr("new_preset_name")
         zone = Zone(generators=[Generator(GEN_INSTRUMENT, instrument_index)])
         preset = Preset(name=name, bank=bank, patch=patch, zones=[zone])
         self.sf.presets.append(preset)
@@ -154,6 +168,82 @@ class EditSession:
     def set_zone_generator(self, zone: Zone, oper: int, amount: int) -> None:
         self._begin()
         zone.set_gen(oper, int(amount))
+
+    # ---------- WAV 导入 ----------
+    def add_sample(self, name, data, sample_rate, root_key=60, loop=None,
+                   sample_type=1, sample_link=0) -> int:
+        """追加一个新采样（数据存内存，保存时写入 smpl 尾部）。返回索引。
+        调用方应在同一批导入前先 _begin() 一次（import_wav_preset 已处理）。"""
+        sf = self.sf
+        start = sf.smpl_samples + 46
+        for index, existing in sf.new_sample_data.items():
+            if index < len(sf.samples):
+                start = max(start, sf.samples[index].end + 46)
+        end = start + len(data)
+        loop_start, loop_end = start, start
+        if loop and loop[1] > loop[0]:
+            loop_start = start + max(0, min(len(data), loop[0]))
+            loop_end = start + max(0, min(len(data), loop[1]))
+        header = SampleHeader(
+            name=name[:20], start=start, end=end,
+            start_loop=loop_start, end_loop=loop_end,
+            sample_rate=int(sample_rate),
+            original_pitch=max(0, min(127, int(root_key))),
+            pitch_correction=0, sample_link=sample_link,
+            sample_type=sample_type)
+        sf.samples.append(header)
+        index = len(sf.samples) - 1
+        from array import array as _array
+        sf.new_sample_data[index] = _array("h", data)
+        return index
+
+    def import_wav_preset(self, wav: dict, name: str = None, bank: int = 0,
+                          key_lo: int = 0, key_hi: int = 127,
+                          root_key: int = None, use_loop: bool = True):
+        """由 parse_wav() 结果新建乐器+预设。双声道拆左右采样+声像区域。
+        返回新建的 Preset。bank 内 patch 自动找空位。"""
+        self._begin()
+        sf = self.sf
+        name = (name or wav.get("name") or tr("new_preset_name"))[:20]
+        root = root_key if root_key is not None else (
+            wav.get("root_key") if wav.get("root_key") is not None else 60)
+        loop = wav.get("loop") if use_loop else None
+        channels = wav["channels"]
+        zones = []
+        if len(channels) >= 2:
+            left = self.add_sample(name + " L", channels[0],
+                                   wav["sample_rate"], root, loop,
+                                   sample_type=4)
+            right = self.add_sample(name + " R", channels[1],
+                                    wav["sample_rate"], root, loop,
+                                    sample_type=2, sample_link=left)
+            sf.samples[left].sample_link = right
+            for index, pan in ((left, -500), (right, 500)):
+                gens = [Generator.make_range(GEN_KEY_RANGE, key_lo, key_hi),
+                        Generator(GEN_PAN, pan)]
+                if loop:
+                    gens.append(Generator(GEN_SAMPLE_MODES, 1))
+                gens.append(Generator(GEN_SAMPLE_ID, index))
+                zones.append(Zone(generators=gens))
+        else:
+            index = self.add_sample(name, channels[0], wav["sample_rate"],
+                                    root, loop, sample_type=1)
+            gens = [Generator.make_range(GEN_KEY_RANGE, key_lo, key_hi)]
+            if loop:
+                gens.append(Generator(GEN_SAMPLE_MODES, 1))
+            gens.append(Generator(GEN_SAMPLE_ID, index))
+            zones.append(Zone(generators=gens))
+        instrument = Instrument(name=name, zones=zones)
+        sf.instruments.append(instrument)
+        used = {(p.bank, p.patch) for p in sf.presets}
+        patch = 0
+        while (bank, patch) in used and patch < 65535:
+            patch += 1
+        preset = Preset(name=name, bank=bank, patch=patch, zones=[
+            Zone(generators=[Generator(GEN_INSTRUMENT,
+                                       len(sf.instruments) - 1)])])
+        sf.presets.append(preset)
+        return preset
 
     # ---------- 采样 ----------
     def rename_sample(self, index: int, name: str) -> None:

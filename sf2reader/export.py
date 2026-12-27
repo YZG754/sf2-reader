@@ -6,6 +6,7 @@ import io
 import json
 import os
 
+from .i18n import tr
 from .parser import SoundFont
 
 FIELDS = ["bank", "patch", "name", "key_lo", "key_hi", "instruments"]
@@ -41,14 +42,14 @@ def export_text(sf: SoundFont, fmt: str) -> str:
                              r["key_hi"], "; ".join(r["instruments"])])
         return buf.getvalue()
     if fmt == "txt":
-        lines = [f"# {os.path.basename(sf.path)}  预设 {len(rows)} 个",
-                 "# bank\tpatch\t名称\t键位范围\t乐器"]
+        lines = [tr("export_header", name=os.path.basename(sf.path), n=len(rows)),
+                 tr("export_columns")]
         for r in rows:
             lines.append("\t".join([
                 str(r["bank"]), str(r["patch"]), r["name"], r["key_range"],
                 "; ".join(r["instruments"])]))
         return "\n".join(lines) + "\n"
-    raise ValueError(f"不支持的导出格式: {fmt}")
+    raise ValueError(tr("export_bad_format", fmt=fmt))
 
 
 def export_file(sf: SoundFont, out_path: str) -> str:
@@ -100,7 +101,7 @@ def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
                 export_file(sf, out_path)
                 ok.append(path)
                 summary_rows.append({
-                    "file": rel, "status": "成功", "presets": len(sf.presets),
+                    "file": rel, "status": tr("batch_ok"), "presets": len(sf.presets),
                     "instruments": len(sf.instruments), "samples": len(sf.samples),
                     "output": out_name,
                     "warnings": "；".join(sf.warnings),
@@ -110,11 +111,11 @@ def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
         except Exception as exc:  # 读不出不中断整批
             failed.append(path)
             summary_rows.append({
-                "file": rel, "status": "失败", "presets": "", "instruments": "",
+                "file": rel, "status": tr("batch_failed"), "presets": "", "instruments": "",
                 "samples": "", "output": "", "warnings": f"{type(exc).__name__}: {exc}",
             })
 
-    summary_path = os.path.join(output_dir, f"汇总.{fmt if fmt in ('csv', 'json') else 'txt'}")
+    summary_path = os.path.join(output_dir, f"{tr('summary_filename')}.{fmt if fmt in ('csv', 'json') else 'txt'}")
     if summary_path.endswith(".json"):
         with open(summary_path, "w", encoding="utf-8") as fh:
             json.dump(summary_rows, fh, ensure_ascii=False, indent=2)
@@ -127,7 +128,7 @@ def batch_export(input_dir: str, output_dir: str, fmt: str = "csv",
             writer.writerows(summary_rows)
     else:
         with open(summary_path, "w", encoding="utf-8") as fh:
-            fh.write("# 文件\t状态\t预设\t乐器\t采样\t输出文件\t警告/失败原因\n")
+            fh.write(tr("summary_columns") + "\n")
             for r in summary_rows:
                 fh.write("\t".join(str(r[k]) for k in
                                      ("file", "status", "presets", "instruments",

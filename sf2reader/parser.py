@@ -10,6 +10,7 @@ import os
 import struct
 from array import array
 
+from .i18n import tr
 from .model import (
     GEN_INSTRUMENT, GEN_KEY_RANGE, GEN_SAMPLE_ID, Generator, Instrument,
     Preset, SampleHeader, Zone,
@@ -69,6 +70,7 @@ class SoundFont:
         self._sm24_size = 0
         self._fh = None
         self._mm = None
+        self.new_sample_data: dict = {}  # 导入的新采样 index -> array('h')
         self._parse()
 
     # ---------- 基础 ----------
@@ -98,17 +100,17 @@ class SoundFont:
     def _parse(self) -> None:
         self._fh = open(self.path, "rb")
         if self.file_size == 0:
-            self.warn("文件为空")
+            self.warn(tr("warn_empty"))
             return
         self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
         mm = self._mm
         if self.file_size < 12 or mm[0:4] != b"RIFF" or mm[8:12] != b"sfbk":
-            self.warn("不是 RIFF/sfbk 文件（文件头不符）")
+            self.warn(tr("warn_not_riff"))
             return
         riff_size = struct.unpack_from("<I", mm, 4)[0]
         riff_end = min(self.file_size, 8 + riff_size)
         if 8 + riff_size > self.file_size:
-            self.warn(f"RIFF 声明长度 {riff_size} 超出文件实际大小，文件可能被截断")
+            self.warn(tr("warn_riff_truncated", size=riff_size))
 
         pdta = {}
         pos = 12
@@ -118,7 +120,7 @@ class SoundFont:
             data_start = pos + 8
             data_end = data_start + size
             if data_end > self.file_size:
-                self.warn(f"块 {fourcc!r} 声明长度 {size} 超出文件，截断读取")
+                self.warn(tr("warn_chunk_truncated", chunk=repr(fourcc), size=size))
                 data_end = self.file_size
                 size = max(0, data_end - data_start)
             if fourcc == b"LIST" and size >= 4:
@@ -130,17 +132,17 @@ class SoundFont:
                 elif list_type == b"pdta":
                     pdta = self._parse_pdta(data_start + 4, data_end)
                 else:
-                    self.warn(f"未知 LIST 类型 {list_type!r}，跳过")
+                    self.warn(tr("warn_unknown_list", kind=repr(list_type)))
             elif fourcc == b"LIST":
-                self.warn("LIST 块过短，跳过")
+                self.warn(tr("warn_list_short"))
             else:
-                self.warn(f"顶层出现非 LIST 块 {fourcc!r}，跳过")
+                self.warn(tr("warn_non_list", chunk=repr(fourcc)))
             pos = data_start + size + (size & 1)  # 块按偶数字节对齐
 
         if self._smpl_offset is None:
-            self.warn("缺少 sdta/smpl 音频数据块")
+            self.warn(tr("warn_no_sdta"))
         if not pdta:
-            self.warn("缺少 pdta 块，无法读出预设")
+            self.warn(tr("warn_no_pdta"))
             return
         self._build_model(pdta)
 
@@ -153,7 +155,7 @@ class SoundFont:
             size = struct.unpack_from("<I", mm, pos + 4)[0]
             data_start = pos + 8
             if data_start + size > end:
-                self.warn(f"子块 {fourcc!r} 超出父块范围，截断读取")
+                self.warn(tr("warn_subchunk_overflow", chunk=repr(fourcc)))
                 size = max(0, end - data_start)
             yield fourcc, data_start, size
             pos = data_start + size + (size & 1)
@@ -177,22 +179,22 @@ class SoundFont:
             elif fourcc == b"sm24":
                 self._sm24_offset, self._sm24_size = ds, size
             else:
-                self.warn(f"sdta 中未知子块 {fourcc!r}，跳过")
+                self.warn(tr("warn_unknown_sdta", chunk=repr(fourcc)))
 
     def _parse_pdta(self, start: int, end: int) -> dict:
         pdta = {}
         for fourcc, ds, size in self._iter_subchunks(start, end):
             rec = PDTA_RECORD_SIZES.get(fourcc)
             if rec is None:
-                self.warn(f"pdta 中未知子块 {fourcc!r}，跳过")
+                self.warn(tr("warn_unknown_pdta", chunk=repr(fourcc)))
                 continue
             if size % rec != 0:
-                self.warn(f"{fourcc.decode()} 大小 {size} 不是记录长度 {rec} 的整数倍，尾部忽略")
+                self.warn(tr("warn_rec_multiple", chunk=fourcc.decode(), size=size, rec=rec))
             count = size // rec
             pdta[fourcc] = (ds, count)
         for need in PDTA_RECORD_SIZES:
             if need not in pdta:
-                self.warn(f"pdta 缺少 {need.decode()} 子块")
+                self.warn(tr("warn_missing_subchunk", chunk=need.decode()))
         return pdta
 
     # ---------- 模型构建 ----------
@@ -206,7 +208,7 @@ class SoundFont:
             try:
                 out.append(struct.unpack_from(fmt, self._mm, ds + i * rec))
             except struct.error:
-                self.warn(f"{fourcc.decode()} 第 {i} 条记录读取失败")
+                self.warn(tr("warn_record_failed", chunk=fourcc.decode(), i=i))
                 break
         return out
 
@@ -218,7 +220,7 @@ class SoundFont:
             gen_end = bags[bi + 1][0] if bi + 1 < len(bags) else len(gens)
             mod_end = bags[bi + 1][1] if bi + 1 < len(bags) else len(mods)
             if gen_ndx > len(gens) or gen_end > len(gens) or gen_end < gen_ndx:
-                self.warn(f"{label} 区域 {bi} 的生成器索引异常 ({gen_ndx}..{gen_end})，已钳制")
+                self.warn(tr("warn_bag_index", label=label, i=bi, start=gen_ndx, end=gen_end))
                 gen_ndx = min(gen_ndx, len(gens))
                 gen_end = max(gen_ndx, min(gen_end, len(gens)))
             zone = Zone(
@@ -256,7 +258,7 @@ class SoundFont:
                 sample_link=r[8], sample_type=r[9]))
         else:
             if shdr:
-                self.warn("shdr 缺少 EOS 结束标记")
+                self.warn(tr("warn_no_eos"))
 
         # 乐器（最后一条 EOI 不计入）
         inst_bags = []
@@ -269,11 +271,11 @@ class SoundFont:
             self.instruments.append(Instrument(name=name))
         else:
             if inst:
-                self.warn("inst 缺少 EOI 结束标记")
+                self.warn(tr("warn_no_eoi"))
                 inst_bags.append(len(ibag))
         for i, instrument in enumerate(self.instruments):
             instrument.zones = self._build_zones(
-                ibag, igen, imod, inst_bags[i], inst_bags[i + 1], f"乐器「{instrument.name}」")
+                ibag, igen, imod, inst_bags[i], inst_bags[i + 1], tr("label_instrument", name=instrument.name))
 
         # 预设（最后一条 EOP 不计入）
         preset_bags = []
@@ -288,21 +290,21 @@ class SoundFont:
                 library=r[4], genre=r[5], morphology=r[6]))
         else:
             if phdr:
-                self.warn("phdr 缺少 EOP 结束标记")
+                self.warn(tr("warn_no_eop"))
                 preset_bags.append(len(pbag))
         for i, preset in enumerate(self.presets):
             preset.zones = self._build_zones(
-                pbag, pgen, pmod, preset_bags[i], preset_bags[i + 1], f"预设「{preset.name}」")
+                pbag, pgen, pmod, preset_bags[i], preset_bags[i + 1], tr("label_preset", name=preset.name))
 
         # 引用完整性检查（只警告）
         for p in self.presets:
             for idx in p.instrument_indices():
                 if not (0 <= idx < len(self.instruments)):
-                    self.warn(f"预设「{p.name}」引用了不存在的乐器 #{idx}")
+                    self.warn(tr("warn_bad_instrument_ref", name=p.name, idx=idx))
         for ins in self.instruments:
             for idx in ins.sample_indices():
                 if not (0 <= idx < len(self.samples)):
-                    self.warn(f"乐器「{ins.name}」引用了不存在的采样 #{idx}")
+                    self.warn(tr("warn_bad_sample_ref", name=ins.name, idx=idx))
 
     # ---------- 键位范围 ----------
     def preset_key_range(self, preset: Preset) -> tuple:
@@ -341,14 +343,16 @@ class SoundFont:
     def read_sample(self, index: int) -> array:
         """读取第 index 个采样的 16 位 PCM（array('h')）。ROM 采样返回空。"""
         if not (0 <= index < len(self.samples)):
-            raise IndexError(f"采样索引越界: {index}")
+            raise IndexError(tr("sample_index_error", index=index))
         sh = self.samples[index]
+        if index in self.new_sample_data:
+            return array("h", self.new_sample_data[index])
         if sh.is_rom or self._smpl_offset is None or sh.length == 0:
             return array("h")
         start = max(0, sh.start)
         end = min(sh.end, self.smpl_samples)
         if end <= start:
-            self.warn(f"采样「{sh.name}」范围 {sh.start}..{sh.end} 超出 smpl 数据")
+            self.warn(tr("warn_sample_range", name=sh.name, start=sh.start, end=sh.end))
             return array("h")
         raw = self._mm[self._smpl_offset + start * 2: self._smpl_offset + end * 2]
         data = array("h")
@@ -365,6 +369,27 @@ class SoundFont:
             out_fh.write(self._mm[pos:pos + chunk])
             pos += chunk
             remaining -= chunk
+
+    def appended_smpl_bytes(self) -> bytes:
+        """导入的新采样在原 smpl 之后的数据（含 46 点零填充间隔）。"""
+        if not self.new_sample_data:
+            return b""
+        base = self.smpl_samples
+        end = base
+        for index, data in self.new_sample_data.items():
+            if index < len(self.samples):
+                end = max(end, self.samples[index].end + 46)
+        buf = bytearray((end - base) * 2)
+        for index, data in self.new_sample_data.items():
+            if index >= len(self.samples):
+                continue
+            sh = self.samples[index]
+            raw = array("h", data)
+            if struct.pack("=h", 1) != struct.pack("<h", 1):
+                raw.byteswap()
+            offset = (sh.start - base) * 2
+            buf[offset:offset + len(raw) * 2] = raw.tobytes()
+        return bytes(buf)
 
     def copy_sm24_to(self, out_fh) -> bool:
         if self._sm24_offset is None:
