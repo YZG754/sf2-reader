@@ -171,6 +171,73 @@ def check_batch(paths):
         assert "失败" in summary and "坏文件" in summary
 
 
+def check_wav_import_export(path):
+    """WAV 导入新建预设 -> 保存 -> 重读校验；采样导出 WAV 带循环点。"""
+    import math
+    import wave
+    from array import array
+
+    from sf2reader.edit import EditSession
+    from sf2reader.synth import render_note
+    from sf2reader.wav_io import export_sample_wav, parse_wav
+    from sf2reader.writer import save_soundfont
+
+    print("\n== WAV 导入/采样导出 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        sr, n = 44100, 22050
+        left = array("h", [int(12000 * math.sin(2 * math.pi * 293.66 * i / sr))
+                           for i in range(n)])
+        right = array("h", [int(9000 * math.sin(2 * math.pi * 293.66 * i / sr))
+                            for i in range(n)])
+        inter = array("h", bytes(4 * n))
+        inter[0::2] = left
+        inter[1::2] = right
+        wav_path = os.path.join(tmp, "testtone.wav")
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(inter.tobytes())
+        wav = parse_wav(wav_path)
+        wav["loop"] = (1000, 20000)
+        wav["root_key"] = 62
+
+        work = os.path.join(tmp, "work.sf2")
+        shutil.copy2(path, work)
+        sf = open_soundfont(work)
+        session = EditSession(sf)
+        preset = session.import_wav_preset(
+            wav, name="TestTone", bank=0, key_lo=40, key_hi=90)
+        out = os.path.join(tmp, "out.sf2")
+        save_soundfont(sf, out)
+        sf.close()
+
+        sf2 = open_soundfont(out)
+        found = [p for p in sf2.presets if p.name == "TestTone"]
+        assert found, "导入的预设重读后不存在"
+        assert sf2.preset_key_range(found[0]) == (40, 90)
+        inst = sf2.instruments[found[0].instrument_indices()[0]]
+        sidx = inst.sample_indices()
+        assert len(sidx) == 2, sidx
+        for index, original in zip(sidx, (left, right)):
+            assert sf2.read_sample(index) == original, "采样数据不逐字节一致"
+            sh = sf2.samples[index]
+            assert (sh.start_loop - sh.start,
+                    sh.end_loop - sh.start) == (1000, 20000)
+            assert sh.original_pitch == 62
+        rendered = render_note(sf2, found[0], 62, 110, duration=1.0,
+                               release_at=0.8, use_cache=False)
+        assert len(rendered) > 10000
+        exported = os.path.join(tmp, "exported.wav")
+        export_sample_wav(sf2, sidx[0], exported)
+        back = parse_wav(exported)
+        assert back["loop"] == (1000, 20000), back["loop"]
+        assert back["root_key"] == 62
+        assert back["channels"][0] == left
+        sf2.close()
+        print("WAV 导入往返 + 采样导出（smpl 循环/根音）OK")
+
+
 def main():
     paths = sys.argv[1:] or [p for p in DEFAULT_FILES if os.path.exists(p)]
     if not paths:
@@ -180,6 +247,7 @@ def main():
         check_file(path)
     check_corrupt(paths[0])
     check_batch(paths)
+    check_wav_import_export(paths[-1])
     print("\n全部测试通过 ✔")
     return 0
 
