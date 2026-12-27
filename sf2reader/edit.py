@@ -2,14 +2,14 @@
 每次操作前深拷贝快照，撤销即恢复快照（模型不大，几百 MB 文件的 pdta 也只有 MB 级）。"""
 from __future__ import annotations
 
-import copy
+from contextlib import contextmanager
 
 from .i18n import tr
 from .model import (
     GEN_COARSE_TUNE, GEN_FINE_TUNE, GEN_INITIAL_ATTENUATION,
     GEN_INSTRUMENT, GEN_KEY_RANGE,
     GEN_OVERRIDING_ROOT_KEY, GEN_PAN, GEN_SAMPLE_ID, GEN_SAMPLE_MODES,
-    GEN_VEL_RANGE, Generator, Instrument, Preset, SampleHeader, Zone,
+    GEN_VEL_RANGE, Generator, Instrument, Preset, SampleHeader, Zone, _uid,
 )
 from .parser import SoundFont
 
@@ -18,16 +18,30 @@ class EditSession:
     def __init__(self, sf: SoundFont):
         self.sf = sf
         self._undo: list = []
+        self._grouped = 0
         self._redo: list = []
-        self.dirty = False
+        self._rev = 0          # 当前状态编号
+        self._next_rev = 0
+        self._saved_rev = 0    # 磁盘上的状态编号
         self._original = self._snapshot()
+
+    @property
+    def dirty(self) -> bool:
+        return self._rev != self._saved_rev
+
+    @property
+    def revision(self) -> int:
+        return self._rev
 
     # ---------- 快照 ----------
     def _snapshot(self):
-        return (copy.deepcopy(self.sf.presets),
-                copy.deepcopy(self.sf.instruments),
-                copy.deepcopy(self.sf.samples),
-                {k: copy.copy(v) for k, v in self.sf.new_sample_data.items()})
+        # 手工 clone 比 copy.deepcopy 快一个数量级（大库打开/每步编辑都要拍）
+        from array import array as _array
+        return ([p.clone() for p in self.sf.presets],
+                [i.clone() for i in self.sf.instruments],
+                [s.clone() for s in self.sf.samples],
+                {k: _array("h", v)
+                 for k, v in self.sf.new_sample_data.items()})
 
     def _restore(self, snap) -> None:
         (self.sf.presets, self.sf.instruments, self.sf.samples,
@@ -41,11 +55,24 @@ class EditSession:
         self._original = self._snapshot()
 
     def _begin(self, label: str = None) -> None:
-        self._undo.append((label or tr("hist_edit"), self._snapshot()))
+        if self._grouped:
+            return
+        self._undo.append((label or tr("hist_edit"), self._snapshot(), self._rev))
         if len(self._undo) > 100:
             self._undo.pop(0)
         self._redo.clear()
-        self.dirty = True
+        self._next_rev += 1
+        self._rev = self._next_rev
+
+    @contextmanager
+    def group(self, label: str):
+        """把一组修改合成一步撤销。"""
+        self._begin(label)
+        self._grouped += 1
+        try:
+            yield
+        finally:
+            self._grouped -= 1
 
     @property
     def can_undo(self) -> bool:
@@ -58,26 +85,26 @@ class EditSession:
     def undo(self) -> bool:
         if not self._undo:
             return False
-        label, snap = self._undo.pop()
-        self._redo.append((label, self._snapshot()))
+        label, snap, rev = self._undo.pop()
+        self._redo.append((label, self._snapshot(), self._rev))
         self._restore(snap)
-        self.dirty = True
+        self._rev = rev
         return True
 
     def redo(self) -> bool:
         if not self._redo:
             return False
-        label, snap = self._redo.pop()
-        self._undo.append((label, self._snapshot()))
+        label, snap, rev = self._redo.pop()
+        self._undo.append((label, self._snapshot(), self._rev))
         self._restore(snap)
-        self.dirty = True
+        self._rev = rev
         return True
 
     def history(self):
         """撤销历史：返回 (labels, current_index)。labels[0] 是初始状态。"""
         labels = [tr("hist_initial")]
-        labels += [label for label, _s in self._undo]
-        labels += [label for label, _s in reversed(self._redo)]
+        labels += [entry[0] for entry in self._undo]
+        labels += [entry[0] for entry in reversed(self._redo)]
         return labels, len(self._undo)
 
     def jump_to(self, index: int) -> bool:
@@ -86,13 +113,29 @@ class EditSession:
         index = max(0, min(len(labels) - 1, int(index)))
         moved = False
         while current > index and self.undo():
-            current -= 1; moved = True
+            current -= 1
+            moved = True
         while current < index and self.redo():
-            current += 1; moved = True
+            current += 1
+            moved = True
         return moved
 
     def mark_saved(self) -> None:
-        self.dirty = False
+        self._saved_rev = self._rev
+
+    def mark_unsaved(self) -> None:
+        """新建空白库：尚未落盘，任何状态（含撤销回初始）都算未保存。"""
+        self._saved_rev = -1
+
+    def free_slot(self, bank: int, patch: int = 0, used=None):
+        """从 (bank, patch) 起找一个空位（patch 限 MIDI 的 0–127）。"""
+        if used is None:
+            used = {(p.bank, p.patch) for p in self.sf.presets}
+        for b in range(bank, 16384):
+            for q in [*range(patch, 128), *range(0, patch)]:
+                if (b, q) not in used:
+                    return b, q
+        return bank, patch
 
     # ---------- 预设 ----------
     def find_duplicate(self, bank: int, patch: int, exclude=None):
@@ -116,14 +159,11 @@ class EditSession:
 
     def copy_preset(self, preset: Preset) -> Preset:
         self._begin(tr("hist_copy_preset", name=preset.name))
-        new = copy.deepcopy(preset)
+        new = preset.clone()
+        new.uid = next(_uid)
         new.name = (preset.name + tr("copy_suffix"))[:20]
-        # 找一个空闲 patch，避免直接重复
-        used = {(p.bank, p.patch) for p in self.sf.presets}
-        patch = preset.patch
-        while (new.bank, patch) in used and patch < 65535:
-            patch += 1
-        new.patch = patch
+        # 找一个空闲位置，避免直接重复
+        new.bank, new.patch = self.free_slot(preset.bank, preset.patch)
         self.sf.presets.append(new)
         return new
 
@@ -137,6 +177,7 @@ class EditSession:
             name = tr("new_preset_name")
         self._begin(tr("hist_new_preset", name=name))
         zone = Zone(generators=[Generator(GEN_INSTRUMENT, instrument_index)])
+        bank, patch = self.free_slot(bank, patch)
         preset = Preset(name=name, bank=bank, patch=patch, zones=[zone])
         self.sf.presets.append(preset)
         return preset
@@ -161,6 +202,10 @@ class EditSession:
     def set_zone_fine_tune(self, zone: Zone, cents: int) -> None:
         self._begin(tr("hist_zone_fine"))
         zone.set_gen(GEN_FINE_TUNE, max(-99, min(99, int(cents))))
+
+    def set_zone_coarse_tune(self, zone: Zone, semitones: int) -> None:
+        self._begin(tr("hist_zone_coarse"))
+        zone.set_gen(GEN_COARSE_TUNE, max(-120, min(120, int(semitones))))
 
     def set_zone_volume(self, zone: Zone, attenuation_cb: int) -> None:
         """音量以初始衰减（centibel，0=最响）表示。"""
@@ -299,10 +344,7 @@ class EditSession:
             zones.append(Zone(generators=gens))
         instrument = Instrument(name=name, zones=zones)
         sf.instruments.append(instrument)
-        used = {(p.bank, p.patch) for p in sf.presets}
-        patch = 0
-        while (bank, patch) in used and patch < 65535:
-            patch += 1
+        bank, patch = self.free_slot(bank)
         preset = Preset(name=name, bank=bank, patch=patch, zones=[
             Zone(generators=[Generator(GEN_INSTRUMENT,
                                        len(sf.instruments) - 1)])])
