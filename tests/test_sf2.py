@@ -238,6 +238,85 @@ def check_wav_import_export(path):
         print("WAV 导入往返 + 采样导出（smpl 循环/根音）OK")
 
 
+
+def check_midi_export_roundtrip():
+    """钢琴卷帘导出 MIDI -> 再导入，音符与速度一致。"""
+    from sf2reader.midi import parse_midi_file, write_midi_file
+    print("\n== MIDI 导出往返 ==")
+    notes = [(0.0, 60, 100, 0.5), (0.5, 64, 90, 0.25), (0.75, 67, 80, 0.75),
+             (1.0, 72, 127, 1.0), (2.0, 48, 64, 0.5)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "roll.mid")
+        count = write_midi_file(path, notes, bpm=96)
+        assert count == len(notes)
+        back = parse_midi_file(path)
+        assert abs(back["bpm"] - 96) < 0.5, back["bpm"]
+        assert len(back["notes"]) == len(notes), back["notes"]
+        for want, got in zip(sorted(notes), back["notes"]):
+            assert abs(want[0] - got[0]) < 0.01, (want, got)
+            assert want[1] == got[1] and want[2] == got[2], (want, got)
+            assert abs(want[3] - got[3]) < 0.01, (want, got)
+    print("MIDI 导出往返 OK（5 音符，96 BPM）")
+
+
+def check_batch_edit_and_history(path):
+    """批量编辑区域一步撤销；撤销历史跳转。"""
+    print("\n== 批量编辑 / 撤销历史 ==")
+    sf = open_soundfont(path)
+    session = EditSession(sf)
+    def fetch_zones():
+        out = []
+        for ins in sf.instruments:
+            for z in ins.zones:
+                if z.gen(53) is not None:
+                    out.append(z)
+            if len(out) >= 3:
+                break
+        return out[:3]
+
+    zones = fetch_zones()
+    assert len(zones) == 3
+    before = [(z.gen_amount(48, 0), z.gen_amount(17, 0), z.key_range)
+              for z in zones]
+    count = session.batch_edit_zones(zones, {
+        "attenuation": ("delta", 30),
+        "pan": ("abs", -100),
+        "fine_tune": ("delta", 5),
+        "key_lo": ("delta", 2),
+    })
+    assert count == 3
+    for z, (atten, _pan, (klo, khi)) in zip(zones, before):
+        assert z.gen_amount(48, 0) == min(1440, atten + 30)
+        assert z.gen_amount(17, 0) == -100
+        assert z.key_range[0] == min(127, klo + 2)
+    labels, current = session.history()
+    assert current == 1 and len(labels) == 2, (labels, current)
+    # 一步撤销恢复全部三个区域
+    assert session.undo()
+    zones = fetch_zones()  # 撤销恢复快照副本，区域对象需重取
+    for z, (atten, pan, krange) in zip(zones, before):
+        assert z.gen_amount(48, 0) == atten
+        assert z.gen_amount(17, 0) == pan
+        assert z.key_range == krange
+    assert session.redo()
+    zones = fetch_zones()
+    assert zones[0].gen_amount(17, 0) == -100
+    # 历史跳转：再做两步，跳回初始再跳回最新
+    session.rename_preset(sf.presets[0], "历史测试")
+    session.set_zone_pan(zones[0], 200)
+    labels, current = session.history()
+    assert len(labels) == 4 and current == 3, (labels, current)
+    assert session.jump_to(0)
+    assert sf.presets[0].name != "历史测试"
+    assert session.jump_to(3)
+    assert sf.presets[0].name == "历史测试"
+    assert fetch_zones()[0].gen_amount(17, 0) == 200
+    labels, current = session.history()
+    assert current == 3
+    sf.close()
+    print("批量编辑一步撤销 + 历史跳转 OK")
+
+
 def main():
     paths = sys.argv[1:] or [p for p in DEFAULT_FILES if os.path.exists(p)]
     if not paths:
@@ -248,6 +327,8 @@ def main():
     check_corrupt(paths[0])
     check_batch(paths)
     check_wav_import_export(paths[-1])
+    check_midi_export_roundtrip()
+    check_batch_edit_and_history(paths[-1])
     print("\n全部测试通过 ✔")
     return 0
 
