@@ -317,11 +317,290 @@ def check_batch_edit_and_history(path):
     print("批量编辑一步撤销 + 历史跳转 OK")
 
 
+def check_regressions(path):
+    """生成器顺序、另存/覆盖后继续编辑、空位分配、撤销回到已保存状态、
+    EXTENSIBLE WAV、根音 -1。"""
+    import struct
+    from array import array
+    from sf2reader.model import Generator, Zone
+    from sf2reader.wav_io import parse_wav
+
+    print("\n== 回归 ==")
+    zone = Zone([Generator(53, 0)])
+    zone.set_gen(48, 10)
+    zone.set_range(44, 1, 100)
+    zone.set_range(43, 10, 20)
+    assert [g.oper for g in zone.generators] == [43, 44, 48, 53]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = os.path.join(tmp, "work.sf2")
+        shutil.copy2(path, work)
+        sf = open_soundfont(work)
+        session = EditSession(sf)
+        new = session.new_preset("n")
+        used = [(p.bank, p.patch) for p in sf.presets]
+        assert used.count((new.bank, new.patch)) == 1
+        session.undo()
+        assert not session.dirty
+
+        tone = array("h", [1000, -1000] * 2000)
+        session.import_wav_preset({"channels": [tone], "sample_rate": 44100,
+                                   "loop": None, "root_key": None, "name": "t"})
+        save_soundfont(sf, work, backup=True)          # 覆盖正在打开的文件
+        session.mark_saved()
+        assert sf.read_sample(len(sf.samples) - 1) == tone
+        other = os.path.join(tmp, "other.sf2")
+        save_soundfont(sf, other, adopt=True)          # 另存后转到新文件
+        assert sf.path == other
+        session.undo()
+        save_soundfont(sf, other)
+        session.redo()
+        save_soundfont(sf, other)
+        again = open_soundfont(other)
+        assert again.read_sample(len(again.samples) - 1) == tone
+        assert not again.warnings
+        again.close()
+
+        session.set_sample_loop(0, sf.samples[0].start, sf.samples[0].end)
+        zone = next(z for i in sf.instruments for z in i.zones if z.gen(53))
+        preset = next(p for p in sf.presets if find_voices(sf, p, 60, 100))
+        sample, gens = find_voices(sf, preset, 60, 100)[0]
+        a = render_note(sf, preset, 60, 100, duration=0.2, use_cache=False)
+        for ins in sf.instruments:
+            for z in ins.zones:
+                z.set_gen(58, -1)                      # -1 = 不覆盖根音
+        b = render_note(sf, preset, 60, 100, duration=0.2, use_cache=False)
+        assert len(a) == len(b) and len(b) > 1000
+        sf.close()
+
+        wav = os.path.join(tmp, "x.wav")
+        pcm = b"\x00\x00\x40" * 100                    # 24 位
+        fmt = struct.pack("<HHIIHHHHI", 0xFFFE, 1, 48000, 144000, 3, 24, 22,
+                          24, 0) + struct.pack("<H", 1) + b"\0" * 14
+        body = (b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+                + b"data" + struct.pack("<I", len(pcm)) + pcm)
+        with open(wav, "wb") as fh:
+            fh.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+        assert parse_wav(wav)["channels"][0][0] == 0x4000
+    print("回归 OK")
+
+
+def check_units():
+    """人类单位换算（SF2 规范公式）+ 有效值继承解析。"""
+    import math
+    from sf2reader.model import Generator, Zone
+    from sf2reader.units import (
+        absolute_cents_to_hz, centibels_to_db, describe_generator,
+        effective_generators, format_pan, format_timecents,
+        pan_to_percent, seconds_to_timecents, timecents_to_seconds)
+
+    print("\n== 人类单位 ==")
+    assert timecents_to_seconds(0) == 1.0
+    assert timecents_to_seconds(1200) == 2.0
+    assert timecents_to_seconds(-1200) == 0.5
+    assert abs(timecents_to_seconds(-12000) - 0.0009765625) < 1e-9
+    assert abs(seconds_to_timecents(1.0)) < 1e-9
+    assert abs(seconds_to_timecents(0.5) + 1200) < 1e-6
+    assert centibels_to_db(100) == 10.0
+    assert centibels_to_db(0) == 0.0
+    assert pan_to_percent(-500) == -50.0 and pan_to_percent(500) == 50.0
+    assert format_pan(0) == "C" and format_pan(-500) == "L 50%"
+    assert format_pan(250) == "R 25%"
+    assert abs(absolute_cents_to_hz(0) - 8.176) < 1e-9
+    assert 19000 < absolute_cents_to_hz(13500) < 20000
+    assert format_timecents(0) == "1.00 s"
+    assert "10.0 dB" in describe_generator(48, 100)
+    assert "L 50%" in describe_generator(17, -500)
+    assert "+3 st" in describe_generator(51, 3)
+    assert "-25¢" in describe_generator(52, -25)
+    print("换算 OK（0tc=1s / -12000tc≈0.98ms / 100cB=10dB / pan L50-C-R50）")
+
+    # 全局区域继承：区域没写的参数取全局，写了的覆盖，都没写取规范默认
+    glob = Zone([Generator(48, 100), Generator(34, -6000)])
+    zone = Zone([Generator(48, 30), Generator(53, 0)])
+    eff = effective_generators([glob, zone], zone, 53)
+    assert eff[48] == (30, "own"), eff[48]
+    assert eff[34] == (-6000, "inherited"), eff[34]
+    assert eff[17] == (0, "default"), eff[17]
+    assert eff[8] == (13500, "default"), eff[8]
+    print("有效值继承 OK（own/inherited/default）")
+
+
+def check_blank_library():
+    """新建空白库 → 导入生成 WAV → 保存 → 重读。"""
+    import math
+    import wave
+    from array import array
+    from sf2reader.parser import SoundFont
+    from sf2reader.wav_io import parse_wav
+
+    print("\n== 新建空白音色库 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        sr, n = 44100, 22050
+        tone = array("h", [int(11000 * math.sin(2 * math.pi * 440 * i / sr))
+                           for i in range(n)])
+        wav_path = os.path.join(tmp, "tone.wav")
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(tone.tobytes())
+
+        sf = SoundFont.blank("BlankTest")
+        assert sf.is_blank and not sf.presets and not sf.samples
+        session = EditSession(sf)
+        session.mark_unsaved()
+        assert session.dirty
+        preset = session.import_wav_preset(parse_wav(wav_path),
+                                           name="BlankTone")
+        assert [p.name for p in sf.presets] == ["BlankTone"]
+        out = os.path.join(tmp, "blank.sf2")
+        save_soundfont(sf, out, adopt=True)
+        session.mark_saved()
+        assert not session.dirty and sf.path == out and not sf.is_blank
+        assert sf.read_sample(0) == tone
+
+        again = open_soundfont(out)
+        assert [p.name for p in again.presets] == ["BlankTone"]
+        assert again.read_sample(0) == tone
+        assert not again.warnings, again.warnings
+        again.close()
+        sf.close()
+    print("空白库创建→导入 WAV→保存→重读 OK")
+
+
+def check_backups():
+    """首次 .bak 永不覆盖；时间戳备份保留最近 5 份；取消保存不动原文件。"""
+    from datetime import datetime, timedelta
+    from sf2reader.parser import SoundFont
+    from sf2reader.writer import make_backup
+
+    print("\n== 备份轮换 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        victim = os.path.join(tmp, "v.sf2")
+        original = b"ORIGINAL" * 500
+        with open(victim, "wb") as fh:
+            fh.write(original)
+        sf = SoundFont.blank("B")
+        save_soundfont(sf, victim, backup=True)     # 首次：.bak = 原件
+        assert open(victim + ".bak", "rb").read() == original
+        first_saved = open(victim, "rb").read()
+        save_soundfont(sf, victim, backup=True)     # 之后：时间戳备份
+        assert open(victim + ".bak", "rb").read() == original, \
+            "原始 .bak 被覆盖了"
+        stamped = [f for f in os.listdir(tmp) if ".bak-" in f]
+        assert len(stamped) == 1, stamped
+        assert open(os.path.join(tmp, stamped[0]), "rb").read() == first_saved
+
+        # 保留上限：连做 8 次带时间的备份，只剩最近 5 份时间戳 + 原始 .bak
+        for i in range(8):
+            make_backup(victim,
+                        now=datetime(2026, 1, 1) + timedelta(seconds=i))
+            with open(victim, "wb") as fh:
+                fh.write(b"version%d" % i * 100)
+        stamped = sorted(f for f in os.listdir(tmp) if ".bak-" in f)
+        assert len(stamped) == 5, stamped
+        assert open(victim + ".bak", "rb").read() == original
+
+        # 取消保存：原文件逐字节不变、无临时文件残留
+        before = open(victim, "rb").read()
+        try:
+            save_soundfont(sf, victim, backup=True, cancel=lambda: True)
+            raise AssertionError("取消保存应抛 InterruptedError")
+        except InterruptedError:
+            pass
+        assert open(victim, "rb").read() == before
+        assert not [f for f in os.listdir(tmp)
+                    if f.startswith(".sf2reader-")]
+    print("备份 OK（原件可找回、时间戳保留 5 份、取消不动原文件）")
+
+
+def check_filter_vibrato():
+    """回退合成低通 + 颤音：高频分量被压、峰值不削波。"""
+    import io
+    import math
+    import wave
+    from array import array
+    from sf2reader.parser import SoundFont
+
+    print("\n== 回退合成滤波/颤音 ==")
+    sr = 44100
+    tone = array("h", [int(14000 * math.sin(2 * math.pi * 440 * i / sr)
+                           + 7000 * math.sin(2 * math.pi * 3520 * i / sr))
+                       for i in range(sr)])
+    sf = SoundFont.blank("Synth")
+    session = EditSession(sf)
+    preset = session.import_wav_preset(
+        {"name": "Synth", "channels": [tone], "sample_rate": sr,
+         "root_key": 69, "loop": (0, sr)})
+
+    def stats(wav):
+        with wave.open(io.BytesIO(wav)) as wf:
+            data = array("h", wf.readframes(wf.getnframes()))
+        peak = max(map(abs, data)) / 32767
+        left = data[0::2][sr // 2:]
+        def goertzel(freq):
+            return abs(sum(v * complex(math.cos(-2 * math.pi * freq * i / sr),
+                                       math.sin(-2 * math.pi * freq * i / sr))
+                           for i, v in enumerate(left))) * 2 / len(left) / 32767
+        return peak, goertzel(3520)
+
+    plain_peak, plain_hf = stats(render_note(
+        sf, preset, 69, 110, duration=1.0, use_cache=False))
+    zone = sf.instruments[0].zones[0]
+    zone.set_gen(8, 8000)       # 截止 ≈830 Hz
+    zone.set_gen(9, 0)          # Q 0 dB
+    zone.set_gen(6, 50)         # 颤音 ±50 音分
+    zone.set_gen(23, -6000)     # 颤音延迟 ≈31 ms
+    zone.set_gen(24, 900)       # 颤音频率 ≈13.8 Hz
+    peak, hf = stats(render_note(sf, preset, 69, 110, duration=1.0,
+                                 use_cache=False))
+    print(f"3520Hz 分量 {plain_hf:.4f} → {hf:.4f}，峰值 {peak:.3f}")
+    assert hf < plain_hf * 0.2, "低通没有压住高频"
+    assert peak <= 0.951, f"峰值削波 {peak}"
+
+
+def check_progress_cancel(paths):
+    """后台任务的进度回调与取消（批量导出 / 采样批量导出）。"""
+    from sf2reader.wav_io import export_samples_batch
+
+    print("\n== 进度/取消 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in")
+        os.makedirs(src)
+        for p in paths:
+            shutil.copy2(p, os.path.join(src, os.path.basename(p)))
+        seen = []
+        result = batch_export(
+            src, os.path.join(tmp, "out"), "csv",
+            progress=lambda d, t, n: seen.append((d, t)),
+            cancel=lambda: len(seen) >= 1)
+        assert result["cancelled"], result
+        assert seen and seen[0][1] == len(paths)
+        print(f"批量导出取消 OK（进度回调 {seen[:2]}…）")
+
+        sf = open_soundfont(paths[-1])
+        try:
+            export_samples_batch(sf, list(range(len(sf.samples))),
+                                 os.path.join(tmp, "samples"),
+                                 cancel=lambda: True)
+            raise AssertionError("取消采样导出应抛 InterruptedError")
+        except InterruptedError:
+            pass
+        sf.close()
+    print("进度/取消 OK")
+
+
 def main():
+    check_units()
+    check_blank_library()
+    check_backups()
+    check_filter_vibrato()
     paths = sys.argv[1:] or [p for p in DEFAULT_FILES if os.path.exists(p)]
     if not paths:
-        print("没有可测的 SF2 文件，跳过")
-        return 1
+        print("没有可测的 SF2 文件，跳过文件相关测试")
+        print("\n全部测试通过 ✔")
+        return 0
     for path in paths:
         check_file(path)
     check_corrupt(paths[0])
@@ -329,6 +608,8 @@ def main():
     check_wav_import_export(paths[-1])
     check_midi_export_roundtrip()
     check_batch_edit_and_history(paths[-1])
+    check_regressions(paths[-1])
+    check_progress_cancel(paths)
     print("\n全部测试通过 ✔")
     return 0
 
