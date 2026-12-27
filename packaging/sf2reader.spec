@@ -2,15 +2,27 @@
 #   pyinstaller packaging/sf2reader.spec --noconfirm
 # 产物：dist/SF2Reader/SF2Reader.exe（onedir，方便 Inno Setup 做安装包，
 # 也满足 PySide6/Qt 的 LGPL 动态链接要求——Qt 库以独立文件形式随包分发）
+import glob
 import os
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
+# FluidSynth 随包 DLL（CI 下载官方 win10-x64 包解到 packaging/fluidsynth/；
+# 本地没有时为空，程序回退纯 Python 合成或系统 FluidSynth）
+_fluid_dlls = [(path, ".") for path in
+               glob.glob(os.path.join(ROOT, "packaging", "fluidsynth", "*.dll"))]
+_fluid_license = os.path.join(ROOT, "packaging", "fluidsynth",
+                              "LICENSE-fluidsynth.txt")
+_datas = [(os.path.join(ROOT, "packaging", "icon.png"), "."),
+          (os.path.join(ROOT, "packaging", "icon.ico"), ".")]
+if os.path.isfile(_fluid_license):
+    _datas.append((_fluid_license, "."))
+
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
-    binaries=[],
-    datas=[],
+    binaries=_fluid_dlls,
+    datas=_datas,
     hiddenimports=["PySide6.QtMultimedia"],
     hookspath=[],
     hooksconfig={},
@@ -37,7 +49,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # icon=os.path.join(ROOT, "packaging", "icon.ico"),  # 放图标后取消注释
+    icon=os.path.join(ROOT, "packaging", "icon.ico"),
 )
 
 coll = COLLECT(

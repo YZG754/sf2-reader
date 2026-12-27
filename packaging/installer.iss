@@ -3,7 +3,7 @@
 ; 安装时可自选安装位置；「设为 .sf2 默认打开器」为可勾选任务（默认勾选，
 ; 取消则不写任何文件关联注册表）。
 #define MyAppName "SF2 读取器"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "YZG754"
 #define MyAppExeName "SF2Reader.exe"
 
@@ -22,6 +22,8 @@ OutputBaseFilename=SF2Reader-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
