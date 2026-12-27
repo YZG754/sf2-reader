@@ -50,6 +50,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(ROOT, "packaging", "icon.ico"),
+    manifest=os.path.join(ROOT, "packaging", "app.manifest"),  # Per-Monitor V2 DPI
 )
 
 coll = COLLECT(
