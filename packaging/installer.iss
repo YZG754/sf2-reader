@@ -3,7 +3,7 @@
 ; 安装时可自选安装位置；「设为 .sf2 默认打开器」为可勾选任务（默认勾选，
 ; 取消则不写任何文件关联注册表）。
 #define MyAppName "SF2 读取器"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.1.2"
 #define MyAppPublisher "YZG754"
 #define MyAppExeName "SF2Reader.exe"
 
