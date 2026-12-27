@@ -32,6 +32,20 @@ jobs:
           python -c "import sf2reader; print(sf2reader.__version__)"
           python -m compileall -q sf2reader main.py
 
+      - name: Download FluidSynth (bundled, pinned v2.3.6)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/FluidSynth/fluidsynth/releases/download/v2.3.6/fluidsynth-2.3.6-win10-x64.zip"
+          $sha = "f49ec7fb2900f2c53386ba1f0b9cd0d6c7d4e2dc76b44eb3a5fd9e210af7ebc3"
+          Invoke-WebRequest $url -OutFile fluidsynth.zip
+          $actual = (Get-FileHash fluidsynth.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $sha) { throw "FluidSynth zip SHA256 mismatch: $actual" }
+          Expand-Archive fluidsynth.zip -DestinationPath fluidsynth-pkg
+          New-Item -ItemType Directory -Force packaging/fluidsynth | Out-Null
+          Copy-Item fluidsynth-pkg/bin/*.dll packaging/fluidsynth/
+          Invoke-WebRequest "https://raw.githubusercontent.com/FluidSynth/fluidsynth/v2.3.6/LICENSE" -OutFile packaging/fluidsynth/LICENSE-fluidsynth.txt
+          Get-ChildItem packaging/fluidsynth
+
       - name: Build with PyInstaller
         run: python -m PyInstaller packaging/sf2reader.spec --noconfirm
 
