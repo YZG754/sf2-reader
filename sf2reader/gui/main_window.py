@@ -1,15 +1,18 @@
 """主窗口：简洁但精致 —— 暖白底、黄铜色点缀、细边框、统一间距。"""
 from __future__ import annotations
 
+import copy
+import json
 import os
 import sys
 import tempfile
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import (QLocale, QObject, QRunnable, QSettings, Qt,
+                            QThreadPool, QTimer, QUrl, Signal)
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QScrollArea, QSpinBox, QSplitter, QStatusBar, QTabWidget, QTableWidget,
@@ -18,12 +21,16 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..i18n import LANGUAGES, detect_language, set_language, tr
 from ..edit import EditSession
 from ..export import batch_export, export_file
 from ..midi import parse_midi_file
 from ..model import GEN_NAMES, GEN_SAMPLE_ID
 from ..parser import SoundFont
-from ..synth import FluidSynth, render_note, render_notes, render_sample
+from ..synth import (FluidSynth, note_cache, render_note, render_notes,
+                     render_sample)
+from ..wav_io import (export_sample_wav, export_samples_batch, parse_wav,
+                      sample_filename)
 from ..writer import save_soundfont
 from .widgets import PianoRollWidget, PianoWidget, WaveformWidget, note_name
 
@@ -88,10 +95,40 @@ def _card(layout) -> QFrame:
     return frame
 
 
+class _RenderSignals(QObject):
+    done = Signal(bytes, int)   # wav, key (-1 = 非键盘音)
+
+
+class _RenderTask(QRunnable):
+    """后台渲染试音 WAV，不阻塞 UI 线程。"""
+
+    def __init__(self, fn, key=-1):
+        super().__init__()
+        self.fn = fn
+        self.key = key
+        self.signals = _RenderSignals()
+
+    def run(self):
+        try:
+            wav = self.fn()
+        except Exception:
+            wav = b""
+        if wav:
+            self.signals.done.emit(wav, self.key)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, initial_path: str = None):
         super().__init__()
-        self.setWindowTitle("SF2 读取器")
+        self.settings = QSettings("YZG754", "SF2Reader")
+        saved = self.settings.value("language", "")
+        self.language = set_language(
+            saved if saved in LANGUAGES
+            else detect_language(QLocale.system().name()))
+        self.setWindowTitle(tr("app_name"))
+        icon_path = self._icon_path()
+        if icon_path:
+            self.setWindowIcon(QIcon(icon_path))
         self.resize(1180, 760)
         self.setAcceptDrops(True)
         self.setStyleSheet(STYLE)
@@ -105,59 +142,191 @@ class MainWindow(QMainWindow):
         self._roll_timer = QTimer(self)
         self._roll_timer.timeout.connect(self._play_roll_once)
         self._midi_in = None
+        self.ab_mode = "edited"   # A=original / B=edited
+        self.favorites = set()    # {(bank, patch)} 当前文件
 
-        self.player = QMediaPlayer(self)
-        self.audio_out = QAudioOutput(self)
-        self.player.setAudioOutput(self.audio_out)
+        # 播放池：32 复音，超出抢最旧（voice stealing）
+        self._players = []
+        for _ in range(32):
+            player = QMediaPlayer(self)
+            out = QAudioOutput(self)
+            player.setAudioOutput(out)
+            self._players.append({"player": player, "out": out,
+                                  "key": None, "seq": 0})
+        self._play_seq = 0
+        self._thread_pool = QThreadPool(self)
+        self._thread_pool.setMaxThreadCount(4)
 
         self._build_menu()
         self._build_ui()
         self.setStatusBar(QStatusBar())
-        self._update_status("把 .sf2 文件拖进来，或用「文件 → 打开」")
+        self._update_status(tr("status_drop_hint"))
         if initial_path:
             self.open_file(initial_path)
 
     # ---------- 界面 ----------
+    @staticmethod
+    def _icon_path():
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates += [os.path.join(meipass, "icon.png"),
+                           os.path.join(meipass, "icon.ico")]
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates += [os.path.join(exe_dir, "icon.png"),
+                       os.path.join(exe_dir, "_internal", "icon.png")]
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates += [os.path.join(here, "..", "..", "packaging", "icon.png"),
+                       os.path.join(here, "..", "..", "docs", "icon.png")]
+        for path in candidates:
+            if os.path.isfile(path):
+                return os.path.normpath(path)
+        return None
+
     def _build_menu(self):
-        menu_file = self.menuBar().addMenu("文件")
-        for text, shortcut, slot in (
-                ("打开…", QKeySequence.Open, self._choose_open),
-                ("另存为…", QKeySequence.SaveAs, self._save_as),
-                ("保存（覆盖前自动备份）", QKeySequence.Save, self._save_overwrite),
+        self.menus = {}
+        self.actions = {}
+        menu_file = self.menuBar().addMenu(tr("menu_file"))
+        self.menus["file"] = menu_file
+        for key, shortcut, slot in (
+                ("act_open", QKeySequence.Open, self._choose_open),
+                ("act_save_as", QKeySequence.SaveAs, self._save_as),
+                ("act_save", QKeySequence.Save, self._save_overwrite),
                 (None, None, None),
-                ("导出预设列表…", None, self._export_list),
-                ("批量导出文件夹…", None, self._batch_export),
+                ("act_export_list", None, self._export_list),
+                ("act_batch_export", None, self._batch_export),
                 (None, None, None),
-                ("退出", QKeySequence.Quit, self.close)):
-            if text is None:
+                ("act_quit", QKeySequence.Quit, self.close)):
+            if key is None:
                 menu_file.addSeparator()
                 continue
-            action = QAction(text, self)
+            action = QAction(tr(key), self)
             if shortcut:
                 action.setShortcut(shortcut)
             action.triggered.connect(slot)
             menu_file.addAction(action)
+            self.actions[key] = action
 
-        menu_edit = self.menuBar().addMenu("编辑")
-        self.action_undo = QAction("撤销", self)
+        menu_file.addSeparator()
+        self.recent_menu = menu_file.addMenu(tr("menu_recent"))
+        self._refresh_recent_menu()
+
+        menu_edit = self.menuBar().addMenu(tr("menu_edit"))
+        self.menus["edit"] = menu_edit
+        self.action_undo = QAction(tr("act_undo"), self)
         self.action_undo.setShortcut(QKeySequence.Undo)
         self.action_undo.triggered.connect(self._undo)
-        self.action_redo = QAction("重做", self)
+        self.action_redo = QAction(tr("act_redo"), self)
         self.action_redo.setShortcut(QKeySequence.Redo)
         self.action_redo.triggered.connect(self._redo)
         menu_edit.addActions([self.action_undo, self.action_redo])
+        self.actions["act_undo"] = self.action_undo
+        self.actions["act_redo"] = self.action_redo
 
-        menu_tools = self.menuBar().addMenu("工具")
-        action_assoc = QAction("关联 .sf2 文件（双击打开）", self)
-        action_assoc.triggered.connect(self._associate)
-        action_midi = QAction("连接 MIDI 键盘", self)
-        action_midi.triggered.connect(self._connect_midi_keyboard)
-        menu_tools.addActions([action_assoc, action_midi])
+        menu_tools = self.menuBar().addMenu(tr("menu_tools"))
+        self.menus["tools"] = menu_tools
+        for key, slot in (("act_import_wav", self._import_wav),
+                          ("act_associate", self._associate),
+                          ("act_midi_kb", self._connect_midi_keyboard)):
+            action = QAction(tr(key), self)
+            action.triggered.connect(slot)
+            menu_tools.addAction(action)
+            self.actions[key] = action
 
-        menu_help = self.menuBar().addMenu("帮助")
-        action_about = QAction("关于", self)
+        # 语言菜单：即时切换并持久化
+        menu_lang = self.menuBar().addMenu(tr("menu_language"))
+        self.menus["language"] = menu_lang
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self.lang_actions = {}
+        for code, label in LANGUAGES.items():
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(code == self.language)
+            action.triggered.connect(
+                lambda _checked=False, c=code: self._set_language(c))
+            group.addAction(action)
+            menu_lang.addAction(action)
+            self.lang_actions[code] = action
+
+        menu_help = self.menuBar().addMenu(tr("menu_help"))
+        self.menus["help"] = menu_help
+        action_about = QAction(tr("act_about"), self)
         action_about.triggered.connect(self._about)
         menu_help.addAction(action_about)
+        self.actions["act_about"] = action_about
+
+    def _set_language(self, code):
+        if code not in LANGUAGES:
+            return
+        self.language = set_language(code)
+        self.settings.setValue("language", code)
+        self.settings.sync()
+        for c, action in self.lang_actions.items():
+            action.setChecked(c == code)
+        self._retranslate()
+
+    def _retranslate(self):
+        """即时切换全部界面文字（不重启）。"""
+        for name, menu in self.menus.items():
+            menu.setTitle(tr(f"menu_{name}"))
+        for key, action in self.actions.items():
+            action.setText(tr(key))
+        if not self.sf:
+            self.file_label.setText(tr("no_file"))
+        else:
+            self._refresh_info_label()
+        self.open_btn.setText(tr("open_sf2"))
+        self.search_edit.setPlaceholderText(tr("search_placeholder"))
+        sort_index = self.sort_combo.currentIndex()
+        self.sort_combo.blockSignals(True)
+        self.sort_combo.clear()
+        self.sort_combo.addItems([tr("sort_bank_patch"), tr("sort_name"),
+                                  tr("sort_key_range")])
+        self.sort_combo.setCurrentIndex(sort_index)
+        self.sort_combo.blockSignals(False)
+        self.preset_table.setHorizontalHeaderLabels(
+            ["Bank", "Patch", tr("col_name"), tr("col_keys")])
+        for key, btn in self.preset_btns.items():
+            btn.setText(tr(key))
+        self.tabs.setTabText(0, tr("tab_detail"))
+        self.tabs.setTabText(1, tr("tab_samples"))
+        self.tabs.setTabText(2, tr("tab_roll"))
+        self.vel_label.setText(tr("velocity"))
+        self.piano_hint.setText(tr("piano_hint"))
+        self.detail_tree.setHeaderLabels([tr("col_item"), tr("col_value")])
+        self.edit_zone_btn.setText(tr("edit_zone_btn"))
+        self.play_sample_btn.setText(tr("play_sample"))
+        self.edit_sample_btn.setText(tr("edit_sample_btn"))
+        self.roll_play_btn.setText(
+            tr("roll_stop") if self._roll_timer.isActive() else tr("roll_play"))
+        self.import_midi_btn.setText(tr("import_midi"))
+        self.clear_roll_btn.setText(tr("clear"))
+        self.loop_label.setText(tr("loop_beats"))
+        self.roll_hint.setText(tr("roll_hint"))
+        self._refresh_title()
+        if self.sf:
+            self._refresh_preset_table()
+            self._refresh_sample_list()
+            self._refresh_detail()
+            if self.current_preset:
+                self._on_preset_selected()
+            else:
+                self._update_status(tr(
+                    "opened", name=os.path.basename(self.sf.path)))
+        else:
+            self._update_status(tr("status_drop_hint"))
+        self.waveform.update()
+        self.recent_menu.setTitle(tr("menu_recent"))
+        self._refresh_recent_menu()
+        self.fav_only_check.setText(tr("fav_only"))
+        self._refresh_fav_button()
+        self.import_wav_btn.setText(tr("btn_import_wav"))
+        self.export_sample_btn.setText(tr("export_sample_wav"))
+        self.export_samples_btn.setText(tr("export_samples_batch"))
+        self.ab_label.setText(tr("ab_label"))
+        self.ab_original_btn.setText(tr("ab_original"))
+        self.ab_edited_btn.setText(tr("ab_edited"))
 
     def _build_ui(self):
         central = QWidget()
@@ -166,16 +335,16 @@ class MainWindow(QMainWindow):
         root.setSpacing(10)
 
         header = QHBoxLayout()
-        self.file_label = QLabel("未打开文件")
+        self.file_label = QLabel(tr("no_file"))
         self.file_label.setObjectName("title")
         self.info_label = QLabel("")
         self.info_label.setObjectName("muted")
         header.addWidget(self.file_label)
         header.addWidget(self.info_label, 1)
-        open_btn = QPushButton("打开 SF2")
-        open_btn.setObjectName("primary")
-        open_btn.clicked.connect(self._choose_open)
-        header.addWidget(open_btn)
+        self.open_btn = QPushButton(tr("open_sf2"))
+        self.open_btn.setObjectName("primary")
+        self.open_btn.clicked.connect(self._choose_open)
+        header.addWidget(self.open_btn)
         root.addLayout(header)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -186,17 +355,17 @@ class MainWindow(QMainWindow):
         left_layout.setSpacing(8)
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索预设名称…")
+        self.search_edit.setPlaceholderText(tr("search_placeholder"))
         self.search_edit.textChanged.connect(self._refresh_preset_table)
         self.sort_combo = QComboBox()
-        self.sort_combo.addItems(["按 Bank/Patch", "按名称", "按键位范围"])
+        self.sort_combo.addItems([tr("sort_bank_patch"), tr("sort_name"), tr("sort_key_range")])
         self.sort_combo.currentIndexChanged.connect(self._refresh_preset_table)
         search_row.addWidget(self.search_edit, 1)
         search_row.addWidget(self.sort_combo)
         left_layout.addLayout(search_row)
 
         self.preset_table = QTableWidget(0, 4)
-        self.preset_table.setHorizontalHeaderLabels(["Bank", "Patch", "名称", "键位"])
+        self.preset_table.setHorizontalHeaderLabels(["Bank", "Patch", tr("col_name"), tr("col_keys")])
         self.preset_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.preset_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.preset_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -211,19 +380,35 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.preset_table, 1)
 
         preset_btns = QHBoxLayout()
-        for text, slot in (("新建", self._new_preset), ("复制", self._copy_preset),
-                           ("改名/Bank", self._edit_preset), ("删除", self._delete_preset)):
-            btn = QPushButton(text)
+        self.preset_btns = {}
+        for key, slot in (("btn_new", self._new_preset), ("btn_copy", self._copy_preset),
+                          ("btn_rename_bank", self._edit_preset),
+                          ("btn_delete", self._delete_preset)):
+            btn = QPushButton(tr(key))
             btn.clicked.connect(slot)
             preset_btns.addWidget(btn)
+            self.preset_btns[key] = btn
         left_layout.addLayout(preset_btns)
+        fav_row = QHBoxLayout()
+        self.fav_only_check = QCheckBox(tr("fav_only"))
+        self.fav_only_check.toggled.connect(self._refresh_preset_table)
+        self.fav_btn = QPushButton(tr("btn_favorite"))
+        self.fav_btn.clicked.connect(self._toggle_favorite)
+        self.import_wav_btn = QPushButton(tr("btn_import_wav"))
+        self.import_wav_btn.setObjectName("primary")
+        self.import_wav_btn.clicked.connect(self._import_wav)
+        fav_row.addWidget(self.fav_only_check)
+        fav_row.addWidget(self.fav_btn)
+        fav_row.addStretch(1)
+        fav_row.addWidget(self.import_wav_btn)
+        left_layout.addLayout(fav_row)
         splitter.addWidget(_card(left_layout))
 
         # 右：标签页
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_detail_tab(), "详情")
-        self.tabs.addTab(self._build_sample_tab(), "采样")
-        self.tabs.addTab(self._build_roll_tab(), "钢琴卷帘")
+        self.tabs.addTab(self._build_detail_tab(), tr("tab_detail"))
+        self.tabs.addTab(self._build_sample_tab(), tr("tab_samples"))
+        self.tabs.addTab(self._build_roll_tab(), tr("tab_roll"))
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 3)
@@ -234,8 +419,8 @@ class MainWindow(QMainWindow):
         bottom_layout.setContentsMargins(10, 8, 10, 10)
         bottom_layout.setSpacing(6)
         vel_row = QHBoxLayout()
-        vel_label = QLabel("力度")
-        vel_label.setObjectName("muted")
+        self.vel_label = QLabel(tr("velocity"))
+        self.vel_label.setObjectName("muted")
         self.vel_slider = QSlider(Qt.Horizontal)
         self.vel_slider.setRange(1, 127)
         self.vel_slider.setValue(100)
@@ -243,13 +428,27 @@ class MainWindow(QMainWindow):
         self.vel_value = QLabel("100")
         self.vel_slider.valueChanged.connect(
             lambda v: (setattr(self, "velocity", v), self.vel_value.setText(str(v))))
-        hint = QLabel("鼠标点键盘，或用电脑键盘 Z 行 / Q 行弹奏")
-        hint.setObjectName("muted")
-        vel_row.addWidget(vel_label)
+        self.piano_hint = QLabel(tr("piano_hint"))
+        self.piano_hint.setObjectName("muted")
+        vel_row.addWidget(self.vel_label)
         vel_row.addWidget(self.vel_slider)
         vel_row.addWidget(self.vel_value)
         vel_row.addStretch(1)
-        vel_row.addWidget(hint)
+        self.ab_label = QLabel(tr("ab_label"))
+        self.ab_label.setObjectName("muted")
+        self.ab_original_btn = QPushButton(tr("ab_original"))
+        self.ab_original_btn.setCheckable(True)
+        self.ab_edited_btn = QPushButton(tr("ab_edited"))
+        self.ab_edited_btn.setCheckable(True)
+        self.ab_edited_btn.setChecked(True)
+        self.ab_original_btn.clicked.connect(
+            lambda: self._set_ab_mode("original"))
+        self.ab_edited_btn.clicked.connect(
+            lambda: self._set_ab_mode("edited"))
+        vel_row.addWidget(self.ab_label)
+        vel_row.addWidget(self.ab_original_btn)
+        vel_row.addWidget(self.ab_edited_btn)
+        vel_row.addWidget(self.piano_hint)
         bottom_layout.addLayout(vel_row)
         self.piano = PianoWidget()
         self.piano.note_on.connect(self._note_on)
@@ -264,13 +463,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         self.detail_tree = QTreeWidget()
-        self.detail_tree.setHeaderLabels(["项目", "值"])
+        self.detail_tree.setHeaderLabels([tr("col_item"), tr("col_value")])
         self.detail_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         layout.addWidget(self.detail_tree, 1)
         zone_btns = QHBoxLayout()
-        edit_zone_btn = QPushButton("编辑选中乐器区域…")
-        edit_zone_btn.clicked.connect(self._edit_zone)
-        zone_btns.addWidget(edit_zone_btn)
+        self.edit_zone_btn = QPushButton(tr("edit_zone_btn"))
+        self.edit_zone_btn.clicked.connect(self._edit_zone)
+        zone_btns.addWidget(self.edit_zone_btn)
         zone_btns.addStretch(1)
         layout.addLayout(zone_btns)
         page = QWidget()
@@ -282,17 +481,25 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         self.sample_list = QListWidget()
+        self.sample_list.setSelectionMode(
+            QAbstractItemView.ExtendedSelection)
         self.sample_list.currentRowChanged.connect(self._on_sample_selected)
         layout.addWidget(self.sample_list, 1)
         self.waveform = WaveformWidget()
         layout.addWidget(self.waveform)
         btns = QHBoxLayout()
-        play_btn = QPushButton("播放采样")
-        play_btn.clicked.connect(self._play_sample)
-        edit_btn = QPushButton("编辑采样…")
-        edit_btn.clicked.connect(self._edit_sample)
-        btns.addWidget(play_btn)
-        btns.addWidget(edit_btn)
+        self.play_sample_btn = QPushButton(tr("play_sample"))
+        self.play_sample_btn.clicked.connect(self._play_sample)
+        self.edit_sample_btn = QPushButton(tr("edit_sample_btn"))
+        self.edit_sample_btn.clicked.connect(self._edit_sample)
+        btns.addWidget(self.play_sample_btn)
+        btns.addWidget(self.edit_sample_btn)
+        self.export_sample_btn = QPushButton(tr("export_sample_wav"))
+        self.export_sample_btn.clicked.connect(self._export_sample)
+        self.export_samples_btn = QPushButton(tr("export_samples_batch"))
+        self.export_samples_btn.clicked.connect(self._export_samples_batch)
+        btns.addWidget(self.export_sample_btn)
+        btns.addWidget(self.export_samples_btn)
         btns.addStretch(1)
         layout.addLayout(btns)
         page = QWidget()
@@ -304,13 +511,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         controls = QHBoxLayout()
-        self.roll_play_btn = QPushButton("▶ 循环播放")
+        self.roll_play_btn = QPushButton(tr("roll_play"))
         self.roll_play_btn.setObjectName("primary")
         self.roll_play_btn.clicked.connect(self._toggle_roll)
-        import_btn = QPushButton("导入 MIDI…")
-        import_btn.clicked.connect(self._import_midi)
-        clear_btn = QPushButton("清空")
-        clear_btn.clicked.connect(self._clear_roll)
+        self.import_midi_btn = QPushButton(tr("import_midi"))
+        self.import_midi_btn.clicked.connect(self._import_midi)
+        self.clear_roll_btn = QPushButton(tr("clear"))
+        self.clear_roll_btn.clicked.connect(self._clear_roll)
         bpm_label = QLabel("BPM")
         bpm_label.setObjectName("muted")
         self.bpm_spin = QSpinBox()
@@ -318,25 +525,25 @@ class MainWindow(QMainWindow):
         self.bpm_spin.setValue(120)
         self.bpm_spin.valueChanged.connect(
             lambda v: setattr(self.roll, "bpm", float(v)))
-        loop_label = QLabel("循环(拍)")
-        loop_label.setObjectName("muted")
+        self.loop_label = QLabel(tr("loop_beats"))
+        self.loop_label.setObjectName("muted")
         self.loop_spin = QSpinBox()
         self.loop_spin.setRange(1, 64)
         self.loop_spin.setValue(8)
         self.loop_spin.valueChanged.connect(
             lambda v: (setattr(self.roll, "loop_beats", float(v)), self.roll.update()))
-        hint = QLabel("点击画音符 · 拖动移动 · 拖右边缘改长短 · 滚轮改力度 · 右键删除")
-        hint.setObjectName("muted")
+        self.roll_hint = QLabel(tr("roll_hint"))
+        self.roll_hint.setObjectName("muted")
         controls.addWidget(self.roll_play_btn)
-        controls.addWidget(import_btn)
-        controls.addWidget(clear_btn)
+        controls.addWidget(self.import_midi_btn)
+        controls.addWidget(self.clear_roll_btn)
         controls.addWidget(bpm_label)
         controls.addWidget(self.bpm_spin)
-        controls.addWidget(loop_label)
+        controls.addWidget(self.loop_label)
         controls.addWidget(self.loop_spin)
         controls.addStretch(1)
         layout.addLayout(controls)
-        layout.addWidget(hint)
+        layout.addWidget(self.roll_hint)
         self.roll = PianoRollWidget()
         self.roll.note_preview.connect(lambda k, v: self._note_on(k, v))
         scroll = QScrollArea()
@@ -357,7 +564,8 @@ class MainWindow(QMainWindow):
     def _refresh_title(self):
         dirty = " *" if self.session and self.session.dirty else ""
         name = os.path.basename(self.sf.path) if self.sf else ""
-        self.setWindowTitle(f"SF2 读取器 — {name}{dirty}" if name else "SF2 读取器")
+        self.setWindowTitle(f"{tr('app_name')} — {name}{dirty}" if name
+                            else tr("app_name"))
         self.action_undo.setEnabled(bool(self.session and self.session.can_undo))
         self.action_redo.setEnabled(bool(self.session and self.session.can_redo))
 
@@ -375,7 +583,7 @@ class MainWindow(QMainWindow):
 
     def _choose_open(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开 SF2", "", "SoundFont (*.sf2);;所有文件 (*)")
+            self, tr("dlg_open_sf2"), "", tr("filter_sf2_all"))
         if path:
             self.open_file(path)
 
@@ -383,7 +591,8 @@ class MainWindow(QMainWindow):
         try:
             sf = SoundFont(path)
         except Exception as exc:
-            QMessageBox.warning(self, "打开失败", f"无法打开文件：\n{exc}")
+            QMessageBox.warning(self, tr("open_failed"),
+                                tr("open_failed_msg", error=exc))
             return
         if self.sf:
             self.sf.close()
@@ -391,20 +600,32 @@ class MainWindow(QMainWindow):
         self.session = EditSession(sf)
         self.current_preset = None
         self.file_label.setText(os.path.basename(path))
-        size_mb = sf.file_size / 1024 / 1024
-        self.info_label.setText(
-            f"{size_mb:.1f} MB · 预设 {len(sf.presets)} · 乐器 {len(sf.instruments)}"
-            f" · 采样 {len(sf.samples)}"
-            + (f" · {sf.info.get('INAM', '')}" if sf.info.get("INAM") else ""))
+        note_cache.clear()
+        self._refresh_info_label()
         if self.fluid.available:
             self.fluid.load(path)
+        self._remember_recent(path)
+        self._load_favorites()
         self._refresh_preset_table()
         self._refresh_sample_list()
         self._refresh_title()
         if sf.warnings:
-            self._update_status("已打开（有警告）：" + "；".join(sf.warnings[:3]))
+            self._update_status(tr("opened_with_warnings",
+                                   warnings="; ".join(sf.warnings[:3])))
         else:
-            self._update_status(f"已打开 {os.path.basename(path)}")
+            self._update_status(tr("opened", name=os.path.basename(path)))
+
+    def _refresh_info_label(self):
+        if not self.sf:
+            self.info_label.setText("")
+            return
+        sf = self.sf
+        text = tr("file_info", mb=sf.file_size / 1024 / 1024,
+                  presets=len(sf.presets), instruments=len(sf.instruments),
+                  samples=len(sf.samples))
+        if sf.info.get("INAM"):
+            text += f" · {sf.info['INAM']}"
+        self.info_label.setText(text)
 
     # ---------- 预设列表 ----------
     def _visible_presets(self):
@@ -414,6 +635,10 @@ class MainWindow(QMainWindow):
         keyword = self.search_edit.text().strip().lower()
         if keyword:
             presets = [p for p in presets if keyword in p.name.lower()]
+        if getattr(self, "fav_only_check", None) is not None and \
+                self.fav_only_check.isChecked():
+            presets = [p for p in presets
+                       if (p.bank, p.patch) in self.favorites]
         mode = self.sort_combo.currentIndex()
         if mode == 0:
             presets.sort(key=lambda p: (p.bank, p.patch))
@@ -428,7 +653,8 @@ class MainWindow(QMainWindow):
         self.preset_table.setRowCount(len(presets))
         for row, p in enumerate(presets):
             lo, hi = self.sf.preset_key_range(p)
-            values = [str(p.bank), str(p.patch), p.name, f"{lo}–{hi}"]
+            star = "★ " if (p.bank, p.patch) in self.favorites else ""
+            values = [str(p.bank), str(p.patch), star + p.name, f"{lo}–{hi}"]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setData(Qt.UserRole, id(p))
@@ -453,19 +679,22 @@ class MainWindow(QMainWindow):
         if self.fluid.available:
             self.fluid.program_select(preset.bank, preset.patch)
         self._refresh_detail()
-        self._update_status(
-            f"{preset.name}（Bank {preset.bank} / Patch {preset.patch}，键位 {lo}–{hi}）")
+        self._refresh_fav_button()
+        self._update_status(tr("preset_status", name=preset.name,
+                               bank=preset.bank, patch=preset.patch,
+                               lo=lo, hi=hi))
+        self._prewarm(preset)
 
     def _refresh_detail(self):
         self.detail_tree.clear()
         if not self.sf or not self.current_preset:
             return
         preset = self.current_preset
-        root = QTreeWidgetItem([f"预设 {preset.name}",
+        root = QTreeWidgetItem([tr("tree_preset", name=preset.name),
                                 f"Bank {preset.bank} · Patch {preset.patch}"])
         self.detail_tree.addTopLevelItem(root)
         for zi, zone in enumerate(preset.zones):
-            zitem = QTreeWidgetItem([f"预设区域 {zi + 1}", ""])
+            zitem = QTreeWidgetItem([tr("tree_preset_zone", n=zi + 1), ""])
             root.addChild(zitem)
             for g in zone.generators:
                 zitem.addChild(QTreeWidgetItem([g.describe(), ""]))
@@ -473,24 +702,27 @@ class MainWindow(QMainWindow):
                 if not (0 <= idx < len(self.sf.instruments)):
                     continue
                 instrument = self.sf.instruments[idx]
-                iitem = QTreeWidgetItem([f"乐器 {instrument.name}", f"#{idx}"])
+                iitem = QTreeWidgetItem([tr("tree_instrument", name=instrument.name), f"#{idx}"])
                 zitem.addChild(iitem)
                 for izi, izone in enumerate(instrument.zones):
-                    iz_item = QTreeWidgetItem([f"乐器区域 {izi + 1}", ""])
+                    iz_item = QTreeWidgetItem([tr("tree_inst_zone", n=izi + 1), ""])
                     iz_item.setData(0, Qt.UserRole, (idx, izi))
                     iitem.addChild(iz_item)
                     for g in izone.generators:
                         text = g.describe()
                         if g.oper == GEN_SAMPLE_ID and 0 <= g.amount < len(self.sf.samples):
-                            text += f"（{self.sf.samples[g.amount].name}）"
+                            text += f" ({self.sf.samples[g.amount].name})"
                         iz_item.addChild(QTreeWidgetItem([text, ""]))
         self.detail_tree.expandToDepth(2)
         if self.sf.info:
-            info_item = QTreeWidgetItem(["文件信息", ""])
+            info_item = QTreeWidgetItem([tr("tree_file_info"), ""])
             self.detail_tree.addTopLevelItem(info_item)
             for key, value in self.sf.info.items():
                 if len(str(value)) < 200:
-                    info_item.addChild(QTreeWidgetItem([key, str(value)]))
+                    label_key = f"info_{key}"
+                    label = tr(label_key)
+                    info_item.addChild(QTreeWidgetItem(
+                        [key if label == label_key else label, str(value)]))
 
     # ---------- 采样页 ----------
     def _refresh_sample_list(self):
@@ -498,9 +730,10 @@ class MainWindow(QMainWindow):
         if not self.sf:
             return
         for i, sh in enumerate(self.sf.samples):
-            self.sample_list.addItem(QListWidgetItem(
-                f"{i:4d}  {sh.name}  ·  {sh.length} 点 · {sh.sample_rate} Hz"
-                f" · 根音 {note_name(sh.original_pitch) if sh.original_pitch < 128 else '—'}"))
+            root = note_name(sh.original_pitch) if sh.original_pitch < 128 else "—"
+            self.sample_list.addItem(QListWidgetItem(tr(
+                "sample_row", i=i, name=sh.name, length=sh.length,
+                rate=sh.sample_rate, root=root)))
 
     def _on_sample_selected(self, row):
         if not self.sf or row < 0 or row >= len(self.sf.samples):
@@ -509,43 +742,94 @@ class MainWindow(QMainWindow):
         try:
             data = self.sf.read_sample(row)
         except Exception as exc:
-            self._update_status(f"采样读取失败：{exc}")
+            self._update_status(tr("sample_read_failed", error=exc))
             return
         loop = None
         if sh.end_loop > sh.start_loop:
             loop = (sh.start_loop - sh.start, sh.end_loop - sh.start)
         self.waveform.set_sample(
-            data, loop, f"{sh.name} · {len(data)} 点 · {sh.sample_rate} Hz")
+            data, loop, tr("sample_title", name=sh.name, length=len(data),
+                           rate=sh.sample_rate))
 
     def _play_sample(self):
         row = self.sample_list.currentRow()
         if not self.sf or row < 0:
             return
-        self._play_wav(render_sample(self.sf, row))
+        sf = self.sf
+        self._render_async(lambda: render_sample(sf, row))
 
     # ---------- 试音 ----------
-    def _play_wav(self, wav_bytes: bytes):
+    def _play_wav(self, wav_bytes: bytes, key: int = None):
+        """播放池播放：找空闲播放器，全忙时抢最旧的（32 复音上限）。"""
+        if not wav_bytes:
+            return
         fd, path = tempfile.mkstemp(prefix="sf2reader-", suffix=".wav")
         with os.fdopen(fd, "wb") as fh:
             fh.write(wav_bytes)
         self._temp_files.append(path)
-        self.player.setSource(QUrl.fromLocalFile(path))
-        self.player.play()
+        slot = None
+        for cand in self._players:
+            if cand["player"].playbackState() != QMediaPlayer.PlayingState:
+                slot = cand
+                break
+        if slot is None:
+            slot = min(self._players, key=lambda c: c["seq"])
+            slot["player"].stop()
+        self._play_seq += 1
+        slot["seq"] = self._play_seq
+        slot["key"] = key
+        slot["player"].setSource(QUrl.fromLocalFile(path))
+        slot["player"].play()
+        return slot
+
+    def _stop_key(self, key: int):
+        for slot in self._players:
+            if slot["key"] == key:
+                slot["player"].stop()
+                slot["key"] = None
+
+    def _render_async(self, fn, key: int = None):
+        task = _RenderTask(fn, -1 if key is None else key)
+        task.signals.done.connect(
+            lambda wav, k: self._play_wav(wav, None if k < 0 else k))
+        self._thread_pool.start(task)
+
+    def _prewarm(self, preset):
+        """选中预设后后台预渲染常用音，第一次弹就不等。"""
+        if self.fluid.available or not self.sf:
+            return
+        sf, vel = self.sf, self.velocity
+        for key in (60, 64, 67, 72):
+            if note_cache.get(sf, preset, key, vel, 2.5, 1.8) is None:
+                task = _RenderTask(
+                    lambda k=key: render_note(sf, preset, k, vel,
+                                              duration=2.5, release_at=1.8))
+                self._thread_pool.start(task)
 
     def _note_on(self, key: int, vel: int = None):
         if not self.sf or not self.current_preset:
-            self._update_status("先打开 SF2 并选中一个预设")
+            self._update_status(tr("select_preset_first"))
             return
         vel = self.velocity if vel is None else vel
-        if self.fluid.available:
+        sf, preset, use_fluid = self._audition()
+        if use_fluid:
+            if self.current_preset:
+                self.fluid.program_select(self.current_preset.bank,
+                                          self.current_preset.patch)
             self.fluid.note_on(key, vel)
+            return
+        cached = note_cache.get(sf, preset, key, vel, 2.5, 1.8)
+        if cached is not None:
+            self._play_wav(cached, key)
         else:
-            self._play_wav(render_note(self.sf, self.current_preset, key, vel,
-                                       duration=2.5, release_at=1.8))
+            self._render_async(
+                lambda: render_note(sf, preset, key, vel,
+                                    duration=2.5, release_at=1.8), key)
 
     def _note_off(self, key: int):
         if self.fluid.available:
             self.fluid.note_off(key)
+        self._stop_key(key)
 
     def keyPressEvent(self, event):
         if event.isAutoRepeat() or isinstance(self.focusWidget(), QLineEdit):
@@ -569,38 +853,40 @@ class MainWindow(QMainWindow):
     def _toggle_roll(self):
         if self._roll_timer.isActive():
             self._roll_timer.stop()
-            self.player.stop()
-            self.roll_play_btn.setText("▶ 循环播放")
+            self._stop_key(-2)
+            self.roll_play_btn.setText(tr("roll_play"))
             return
         if not self.sf or not self.current_preset:
-            self._update_status("先打开 SF2 并选中一个预设")
+            self._update_status(tr("select_preset_first"))
             return
         self._play_roll_once()
         loop_sec = self.roll.loop_beats * 60.0 / self.roll.bpm
         self._roll_timer.start(int(loop_sec * 1000))
-        self.roll_play_btn.setText("■ 停止")
+        self.roll_play_btn.setText(tr("roll_stop"))
 
     def _play_roll_once(self):
         if not self.sf or not self.current_preset:
             return
         notes = [n for n in self.roll.notes_seconds()
                  if n[0] < self.roll.loop_beats * 60.0 / self.roll.bpm]
-        self._play_wav(render_notes(self.sf, self.current_preset, notes, tail=0.3))
+        sf, preset, _use_fluid = self._audition()
+        self._render_async(
+            lambda: render_notes(sf, preset, notes, tail=0.3), -2)
 
     def _import_midi(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入 MIDI", "", "MIDI 文件 (*.mid *.midi)")
+            self, tr("dlg_import_midi"), "", tr("filter_midi"))
         if not path:
             return
         try:
             result = parse_midi_file(path)
         except Exception as exc:
-            QMessageBox.warning(self, "导入失败", str(exc))
+            QMessageBox.warning(self, tr("import_failed"), str(exc))
             return
         self.roll.set_notes_seconds(result["notes"], result["bpm"])
         self.bpm_spin.setValue(int(result["bpm"]))
         self.loop_spin.setValue(int(self.roll.loop_beats))
-        self._update_status(f"已导入 {len(result['notes'])} 个音符")
+        self._update_status(tr("imported_notes", n=len(result["notes"])))
 
     def _clear_roll(self):
         self.roll.notes = []
@@ -609,6 +895,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 编辑 ----------
     def _after_edit(self):
+        note_cache.clear()
         self._refresh_preset_table()
         self._refresh_sample_list()
         self._refresh_detail()
@@ -617,19 +904,19 @@ class MainWindow(QMainWindow):
     def _undo(self):
         if self.session and self.session.undo():
             self._after_edit()
-            self._update_status("已撤销")
+            self._update_status(tr("undone"))
 
     def _redo(self):
         if self.session and self.session.redo():
             self._after_edit()
-            self._update_status("已重做")
+            self._update_status(tr("redone"))
 
     def _preset_context_menu(self, pos):
         menu = QMenu(self)
-        for text, slot in (("改名 / Bank / Patch…", self._edit_preset),
-                           ("复制预设", self._copy_preset),
-                           ("删除预设", self._delete_preset)):
-            action = QAction(text, self)
+        for key, slot in (("ctx_edit_preset", self._edit_preset),
+                          ("ctx_copy_preset", self._copy_preset),
+                          ("ctx_delete_preset", self._delete_preset)):
+            action = QAction(tr(key), self)
             action.triggered.connect(slot)
             menu.addAction(action)
         menu.exec(self.preset_table.viewport().mapToGlobal(pos))
@@ -639,7 +926,7 @@ class MainWindow(QMainWindow):
         if not preset:
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("编辑预设")
+        dialog.setWindowTitle(tr("dlg_edit_preset"))
         form = QFormLayout(dialog)
         name_edit = QLineEdit(preset.name)
         bank_spin = QSpinBox()
@@ -648,14 +935,14 @@ class MainWindow(QMainWindow):
         patch_spin = QSpinBox()
         patch_spin.setRange(0, 65535)
         patch_spin.setValue(preset.patch)
-        form.addRow("名称", name_edit)
+        form.addRow(tr("field_name"), name_edit)
         form.addRow("Bank", bank_spin)
         form.addRow("Patch", patch_spin)
         btns = QHBoxLayout()
-        ok_btn = QPushButton("确定")
+        ok_btn = QPushButton(tr("btn_ok"))
         ok_btn.setObjectName("primary")
         ok_btn.clicked.connect(dialog.accept)
-        cancel_btn = QPushButton("取消")
+        cancel_btn = QPushButton(tr("btn_cancel"))
         cancel_btn.clicked.connect(dialog.reject)
         btns.addStretch(1)
         btns.addWidget(cancel_btn)
@@ -669,9 +956,9 @@ class MainWindow(QMainWindow):
             preset, bank_spin.value(), patch_spin.value())
         if dup is not None:
             QMessageBox.warning(
-                self, "Bank/Patch 重复",
-                f"Bank {bank_spin.value()} / Patch {patch_spin.value()} "
-                f"已存在预设「{dup.name}」，两者会冲突。")
+                self, tr("dup_title"),
+                tr("dup_msg", bank=bank_spin.value(),
+                   patch=patch_spin.value(), name=dup.name))
         self._after_edit()
 
     def _copy_preset(self):
@@ -684,8 +971,9 @@ class MainWindow(QMainWindow):
         preset = self._selected_preset()
         if not preset:
             return
-        if QMessageBox.question(self, "删除预设",
-                                f"确定删除预设「{preset.name}」？") != QMessageBox.Yes:
+        if QMessageBox.question(
+                self, tr("delete_preset_title"),
+                tr("delete_preset_msg", name=preset.name)) != QMessageBox.Yes:
             return
         self.session.delete_preset(preset)
         self.current_preset = None
@@ -694,7 +982,9 @@ class MainWindow(QMainWindow):
     def _new_preset(self):
         if not self.sf:
             return
-        name, ok = QInputDialog.getText(self, "新建预设", "名称：", text="新预设")
+        name, ok = QInputDialog.getText(
+            self, tr("new_preset_title"), tr("name_prompt"),
+            text=tr("new_preset_name"))
         if ok:
             self.session.new_preset(name=name)
             self._after_edit()
@@ -703,8 +993,8 @@ class MainWindow(QMainWindow):
         item = self.detail_tree.currentItem()
         data = item.data(0, Qt.UserRole) if item else None
         if not data:
-            QMessageBox.information(self, "编辑区域",
-                                    "先在详情树里选中一个「乐器区域」。")
+            QMessageBox.information(self, tr("edit_zone_title"),
+                                    tr("edit_zone_pick"))
             return
         inst_idx, zone_idx = data
         zone = self.sf.instruments[inst_idx].zones[zone_idx]
@@ -713,7 +1003,7 @@ class MainWindow(QMainWindow):
                              GEN_OVERRIDING_ROOT_KEY, GEN_PAN,
                              GEN_RELEASE_VOL_ENV, GEN_SUSTAIN_VOL_ENV)
         dialog = QDialog(self)
-        dialog.setWindowTitle("编辑乐器区域")
+        dialog.setWindowTitle(tr("dlg_edit_zone"))
         form = QFormLayout(dialog)
 
         def spin(lo, hi, value):
@@ -736,21 +1026,16 @@ class MainWindow(QMainWindow):
             "sustain": spin(0, 1440, zone.gen_amount(GEN_SUSTAIN_VOL_ENV, 0)),
             "release": spin(-12000, 8000, zone.gen_amount(GEN_RELEASE_VOL_ENV, -12000)),
         }
-        labels = {"key_lo": "键位下限", "key_hi": "键位上限",
-                  "vel_lo": "力度下限", "vel_hi": "力度上限",
-                  "root": "根音覆盖（-1=用采样原始音高）",
-                  "fine": "微调（音分）", "atten": "衰减（centibel，0最响）",
-                  "pan": "声像（-500左…500右）",
-                  "attack": "包络起音（timecents）", "decay": "包络衰减（timecents）",
-                  "sustain": "包络延音衰减（centibel）",
-                  "release": "包络释音（timecents）"}
+        labels = {k: tr(f"zone_{k}") for k in
+                  ("key_lo", "key_hi", "vel_lo", "vel_hi", "root", "fine",
+                   "atten", "pan", "attack", "decay", "sustain", "release")}
         for key, label in labels.items():
             form.addRow(label, fields[key])
         btns = QHBoxLayout()
-        ok_btn = QPushButton("确定")
+        ok_btn = QPushButton(tr("btn_ok"))
         ok_btn.setObjectName("primary")
         ok_btn.clicked.connect(dialog.accept)
-        cancel_btn = QPushButton("取消")
+        cancel_btn = QPushButton(tr("btn_cancel"))
         cancel_btn.clicked.connect(dialog.reject)
         btns.addStretch(1)
         btns.addWidget(cancel_btn)
@@ -776,7 +1061,7 @@ class MainWindow(QMainWindow):
             return
         sh = self.sf.samples[row]
         dialog = QDialog(self)
-        dialog.setWindowTitle("编辑采样")
+        dialog.setWindowTitle(tr("dlg_edit_sample"))
         form = QFormLayout(dialog)
         name_edit = QLineEdit(sh.name)
         loop_start = QSpinBox()
@@ -791,16 +1076,16 @@ class MainWindow(QMainWindow):
         corr_spin = QSpinBox()
         corr_spin.setRange(-99, 99)
         corr_spin.setValue(sh.pitch_correction)
-        form.addRow("名称", name_edit)
-        form.addRow("循环起点", loop_start)
-        form.addRow("循环终点", loop_end)
-        form.addRow("原始音高", pitch_spin)
-        form.addRow("音高修正（音分）", corr_spin)
+        form.addRow(tr("field_name"), name_edit)
+        form.addRow(tr("sample_loop_start"), loop_start)
+        form.addRow(tr("sample_loop_end"), loop_end)
+        form.addRow(tr("sample_pitch"), pitch_spin)
+        form.addRow(tr("sample_pitch_corr"), corr_spin)
         btns = QHBoxLayout()
-        ok_btn = QPushButton("确定")
+        ok_btn = QPushButton(tr("btn_ok"))
         ok_btn.setObjectName("primary")
         ok_btn.clicked.connect(dialog.accept)
-        cancel_btn = QPushButton("取消")
+        cancel_btn = QPushButton(tr("btn_cancel"))
         cancel_btn.clicked.connect(dialog.reject)
         btns.addStretch(1)
         btns.addWidget(cancel_btn)
@@ -820,7 +1105,7 @@ class MainWindow(QMainWindow):
         if not self.sf:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "另存为", "", "SoundFont (*.sf2)")
+            self, tr("dlg_save_as"), "", tr("filter_sf2"))
         if not path:
             return
         if not path.lower().endswith(".sf2"):
@@ -828,65 +1113,290 @@ class MainWindow(QMainWindow):
         try:
             save_soundfont(self.sf, path, backup=False)
         except Exception as exc:
-            QMessageBox.warning(self, "保存失败", str(exc))
+            QMessageBox.warning(self, tr("save_failed"), str(exc))
             return
         self.session.mark_saved()
         self._refresh_title()
-        self._update_status(f"已另存为 {path}")
+        self._update_status(tr("saved_as", path=path))
 
     def _save_overwrite(self):
         if not self.sf:
             return
         if QMessageBox.question(
-                self, "覆盖原文件",
-                f"覆盖 {os.path.basename(self.sf.path)}？\n"
-                "覆盖前会自动备份为 .bak。") != QMessageBox.Yes:
+                self, tr("overwrite_title"),
+                tr("overwrite_msg",
+                   name=os.path.basename(self.sf.path))) != QMessageBox.Yes:
             return
         try:
             save_soundfont(self.sf, self.sf.path, backup=True)
         except Exception as exc:
-            QMessageBox.warning(self, "保存失败", str(exc))
+            QMessageBox.warning(self, tr("save_failed"), str(exc))
             return
         self.session.mark_saved()
         self._refresh_title()
-        self._update_status("已保存，原文件备份为 .bak")
+        self._update_status(tr("saved_backup"))
 
     def _export_list(self):
         if not self.sf:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出预设列表", "", "CSV (*.csv);;TXT (*.txt);;JSON (*.json)")
+            self, tr("dlg_export_list"), "",
+            "CSV (*.csv);;TXT (*.txt);;JSON (*.json)")
         if not path:
             return
         try:
             export_file(self.sf, path)
         except Exception as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
+            QMessageBox.warning(self, tr("export_failed"), str(exc))
             return
-        self._update_status(f"已导出到 {path}")
+        self._update_status(tr("exported_to", path=path))
 
     def _batch_export(self):
-        input_dir = QFileDialog.getExistingDirectory(self, "选择 SF2 文件夹（含子文件夹）")
+        input_dir = QFileDialog.getExistingDirectory(self, tr("dlg_pick_sf2_folder"))
         if not input_dir:
             return
-        output_dir = QFileDialog.getExistingDirectory(self, "选择导出目标文件夹")
+        output_dir = QFileDialog.getExistingDirectory(self, tr("dlg_pick_output_folder"))
         if not output_dir:
             return
-        fmt, ok = QInputDialog.getItem(self, "导出格式", "格式：",
+        fmt, ok = QInputDialog.getItem(
+            self, tr("export_format_title"), tr("export_format_prompt"),
                                        ["csv", "txt", "json"], 0, False)
         if not ok:
             return
         result = batch_export(input_dir, output_dir, fmt, recursive=True)
         QMessageBox.information(
-            self, "批量导出完成",
-            f"成功 {len(result['ok'])} 个，失败 {len(result['failed'])} 个。\n"
-            f"汇总表：{result['summary']}")
+            self, tr("batch_done_title"),
+            tr("batch_done_msg", ok=len(result["ok"]),
+               failed=len(result["failed"]), summary=result["summary"]))
+
+    # ---------- 最近打开 / 收藏 ----------
+    def _recent_files(self):
+        files = self.settings.value("recent_files", [])
+        if isinstance(files, str):
+            files = [files]
+        return list(files or [])
+
+    def _refresh_recent_menu(self):
+        self.recent_menu.clear()
+        files = self._recent_files()
+        if not files:
+            action = QAction(tr("recent_empty"), self)
+            action.setEnabled(False)
+            self.recent_menu.addAction(action)
+            return
+        for path in files:
+            action = QAction(os.path.basename(path), self)
+            action.setToolTip(path)
+            action.triggered.connect(
+                lambda _c=False, p=path: self._open_recent(p))
+            self.recent_menu.addAction(action)
+        self.recent_menu.addSeparator()
+        clear = QAction(tr("recent_clear"), self)
+        clear.triggered.connect(self._clear_recent)
+        self.recent_menu.addAction(clear)
+
+    def _open_recent(self, path):
+        if not os.path.isfile(path):
+            self._update_status(tr("recent_missing", path=path))
+            files = [f for f in self._recent_files() if f != path]
+            self.settings.setValue("recent_files", files)
+            self.settings.sync()
+            self._refresh_recent_menu()
+            return
+        self.open_file(path)
+
+    def _clear_recent(self):
+        self.settings.setValue("recent_files", [])
+        self.settings.sync()
+        self._refresh_recent_menu()
+
+    def _remember_recent(self, path):
+        path = os.path.abspath(path)
+        files = [f for f in self._recent_files() if f != path]
+        files.insert(0, path)
+        self.settings.setValue("recent_files", files[:10])
+        self.settings.sync()
+        self._refresh_recent_menu()
+
+    def _load_favorites(self):
+        self.favorites = set()
+        if not self.sf:
+            return
+        try:
+            all_favs = json.loads(
+                self.settings.value("favorites_json", "{}") or "{}")
+        except (ValueError, TypeError):
+            all_favs = {}
+        for bank, patch in all_favs.get(self.sf.path, []):
+            self.favorites.add((int(bank), int(patch)))
+
+    def _save_favorites(self):
+        if not self.sf:
+            return
+        try:
+            all_favs = json.loads(
+                self.settings.value("favorites_json", "{}") or "{}")
+        except (ValueError, TypeError):
+            all_favs = {}
+        if self.favorites:
+            all_favs[self.sf.path] = sorted(self.favorites)
+        else:
+            all_favs.pop(self.sf.path, None)
+        self.settings.setValue("favorites_json", json.dumps(all_favs))
+        self.settings.sync()
+
+    def _refresh_fav_button(self):
+        preset = self.current_preset
+        on = bool(preset and (preset.bank, preset.patch) in self.favorites)
+        self.fav_btn.setText(tr("btn_favorite_on") if on
+                             else tr("btn_favorite"))
+
+    def _toggle_favorite(self):
+        preset = self._selected_preset()
+        if not preset:
+            return
+        key = (preset.bank, preset.patch)
+        if key in self.favorites:
+            self.favorites.discard(key)
+        else:
+            self.favorites.add(key)
+        self._save_favorites()
+        self._refresh_fav_button()
+        self._refresh_preset_table()
+
+    # ---------- A/B 对比试听 ----------
+    def _set_ab_mode(self, mode):
+        self.ab_mode = mode
+        self.ab_original_btn.setChecked(mode == "original")
+        self.ab_edited_btn.setChecked(mode == "edited")
+        self._update_status(tr("ab_status_original" if mode == "original"
+                               else "ab_status_edited"))
+
+    def _audition(self):
+        """返回 (sf, preset, use_fluid)：A 侧用打开时的原始快照，
+        B 侧用当前编辑状态（有未保存修改时走回退合成，FluidSynth
+        里还是原文件）。"""
+        if self.ab_mode == "original" and self.session is not None:
+            presets, instruments, samples, new_data = \
+                self.session.original_snapshot()
+            preset = None
+            cur = self.current_preset
+            for cand in presets:
+                if cur and (cand.bank, cand.patch) == (cur.bank, cur.patch):
+                    preset = cand
+                    break
+            if preset is None and presets:
+                preset = presets[0]
+            sf = copy.copy(self.sf)
+            sf.presets, sf.instruments = presets, instruments
+            sf.samples, sf.new_sample_data = samples, new_data
+            return sf, preset, self.fluid.available
+        dirty = bool(self.session and self.session.dirty)
+        return self.sf, self.current_preset, \
+            self.fluid.available and not dirty
+
+    # ---------- 采样导出 / WAV 导入 ----------
+    def _export_sample(self):
+        row = self.sample_list.currentRow()
+        if not self.sf or row < 0:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("dlg_export_sample"), sample_filename(self.sf, row),
+            tr("filter_wav"))
+        if not path:
+            return
+        if not path.lower().endswith(".wav"):
+            path += ".wav"
+        try:
+            export_sample_wav(self.sf, row, path)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("export_failed"), str(exc))
+            return
+        self._update_status(tr("sample_exported", path=path))
+
+    def _export_samples_batch(self):
+        if not self.sf:
+            return
+        selected = sorted({item.row() for item in
+                           self.sample_list.selectedIndexes()})
+        indices = selected if len(selected) > 1 else \
+            list(range(len(self.sf.samples)))
+        out_dir = QFileDialog.getExistingDirectory(
+            self, tr("dlg_pick_sample_folder"))
+        if not out_dir:
+            return
+        try:
+            written = export_samples_batch(self.sf, indices, out_dir)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("export_failed"), str(exc))
+            return
+        self._update_status(tr("samples_exported", n=len(written),
+                               path=out_dir))
+
+    def _import_wav(self):
+        if not self.sf:
+            self._update_status(tr("select_preset_first"))
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, tr("dlg_import_wav"), "", tr("filter_wav"))
+        if not paths:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("dlg_import_wav"))
+        form = QFormLayout(dialog)
+        form.addRow(QLabel(tr("import_wav_settings")))
+        bank_spin = QSpinBox()
+        bank_spin.setRange(0, 65535)
+        key_lo = QSpinBox()
+        key_lo.setRange(0, 127)
+        key_hi = QSpinBox()
+        key_hi.setRange(0, 127)
+        key_hi.setValue(127)
+        root_spin = QSpinBox()
+        root_spin.setRange(0, 127)
+        root_spin.setValue(60)
+        loop_check = QCheckBox(tr("import_loop"))
+        loop_check.setChecked(True)
+        form.addRow(tr("import_bank"), bank_spin)
+        form.addRow(tr("import_key_lo"), key_lo)
+        form.addRow(tr("import_key_hi"), key_hi)
+        form.addRow(tr("import_root"), root_spin)
+        form.addRow(loop_check)
+        btns = QHBoxLayout()
+        ok_btn = QPushButton(tr("btn_ok"))
+        ok_btn.setObjectName("primary")
+        ok_btn.clicked.connect(dialog.accept)
+        cancel_btn = QPushButton(tr("btn_cancel"))
+        cancel_btn.clicked.connect(dialog.reject)
+        btns.addStretch(1)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(ok_btn)
+        form.addRow(btns)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        names = []
+        try:
+            for path in paths:
+                wav = parse_wav(path)
+                preset = self.session.import_wav_preset(
+                    wav, bank=bank_spin.value(),
+                    key_lo=key_lo.value(), key_hi=key_hi.value(),
+                    root_key=None if wav.get("root_key") is not None
+                    else root_spin.value(),
+                    use_loop=loop_check.isChecked())
+                names.append(preset.name)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("import_failed_wav"), str(exc))
+            return
+        self._after_edit()
+        self._update_status(tr("import_done", n=len(names),
+                               names=", ".join(names)))
 
     # ---------- 工具 ----------
     def _associate(self):
         if sys.platform != "win32":
-            QMessageBox.information(self, "文件关联",
-                                    "文件关联仅支持 Windows。")
+            QMessageBox.information(self, tr("assoc_title"),
+                                    tr("assoc_windows_only"))
             return
         import winreg
         exe = sys.executable
@@ -894,31 +1404,38 @@ class MainWindow(QMainWindow):
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
                                   r"Software\Classes\.sf2") as key:
                 winreg.SetValueEx(key, None, 0, winreg.REG_SZ, "SF2Reader.File")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                  r"Software\Classes\SF2Reader.File") as key:
+                winreg.SetValueEx(key, None, 0, winreg.REG_SZ,
+                                  "SoundFont (.sf2)")
+            with winreg.CreateKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Classes\SF2Reader.File\DefaultIcon") as key:
+                winreg.SetValueEx(key, None, 0, winreg.REG_SZ, f"{exe},0")
             with winreg.CreateKey(
                     winreg.HKEY_CURRENT_USER,
                     r"Software\Classes\SF2Reader.File\shell\open\command") as key:
                 winreg.SetValueEx(key, None, 0, winreg.REG_SZ,
                                   f'"{exe}" "%1"')
-            QMessageBox.information(self, "文件关联",
-                                    "已关联 .sf2，双击即可用 SF2 读取器打开。")
+            QMessageBox.information(self, tr("assoc_title"), tr("assoc_done"))
         except OSError as exc:
-            QMessageBox.warning(self, "关联失败", str(exc))
+            QMessageBox.warning(self, tr("assoc_failed"), str(exc))
 
     def _connect_midi_keyboard(self):
         try:
             import mido
         except ImportError:
-            QMessageBox.information(
-                self, "MIDI 键盘",
-                "未安装 mido / python-rtmidi，外接 MIDI 键盘不可用。\n"
-                "可运行 pip install mido python-rtmidi 后重试。")
+            QMessageBox.information(self, tr("midi_kb_title"),
+                                    tr("midi_no_lib"))
             return
         names = mido.get_input_names()
         if not names:
-            QMessageBox.information(self, "MIDI 键盘", "没有检测到 MIDI 输入设备。")
+            QMessageBox.information(self, tr("midi_kb_title"),
+                                    tr("midi_no_device"))
             return
-        name, ok = QInputDialog.getItem(self, "选择 MIDI 设备", "设备：",
-                                        names, 0, False)
+        name, ok = QInputDialog.getItem(
+            self, tr("midi_pick_title"), tr("midi_pick_prompt"),
+            names, 0, False)
         if not ok:
             return
         if self._midi_in:
@@ -934,35 +1451,20 @@ class MainWindow(QMainWindow):
                 self._note_off(msg.note)
 
         self._midi_in = mido.open_input(name, callback=callback)
-        self._update_status(f"MIDI 键盘已连接：{name}")
+        self._update_status(tr("midi_connected", name=name))
 
     def _about(self):
-        fluid_state = "已检测到，使用 FluidSynth 发声" if self.fluid.available \
-            else "未检测到，使用内置纯 Python 合成发声"
+        fluid_state = tr("fluid_on") if self.fluid.available else tr("fluid_off")
         dialog = QDialog(self)
-        dialog.setWindowTitle("关于 SF2 读取器")
+        dialog.setWindowTitle(tr("about_title"))
         dialog.resize(460, 420)
         layout = QVBoxLayout(dialog)
         browser = QTextBrowser()
         browser.setOpenExternalLinks(True)
-        browser.setHtml(f"""
-        <h2>SF2 读取器 {__version__}</h2>
-        <p>打开、查看、试音、导出与编辑 SoundFont (.sf2) 文件。
-        不随软件附带任何音色库。</p>
-        <p>发声引擎：{fluid_state}。</p>
-        <h3>组件与许可证</h3>
-        <ul>
-          <li><b>本软件</b> — MIT License</li>
-          <li><b>Python</b> — PSF License</li>
-          <li><b>PySide6 / Qt</b> — LGPL v3（动态链接，未修改 Qt 本身）</li>
-          <li><b>FluidSynth</b>（可选，系统自备）— LGPL v2.1+</li>
-          <li><b>mido / python-rtmidi</b>（可选）— MIT</li>
-        </ul>
-        <p>PySide6 与 FluidSynth 为 LGPL 组件：本软件以动态链接方式使用，
-        不修改其源码；分发时保留其许可证文本，用户可自行替换这些库文件。</p>
-        """)
+        browser.setHtml(tr("about_html", version=__version__,
+                           fluid=fluid_state))
         layout.addWidget(browser)
-        close_btn = QPushButton("关闭")
+        close_btn = QPushButton(tr("btn_close"))
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
         dialog.exec()
@@ -970,7 +1472,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.session and self.session.dirty:
             answer = QMessageBox.question(
-                self, "未保存的修改", "有未保存的修改，确定退出？",
+                self, tr("unsaved_title"), tr("unsaved_msg"),
                 QMessageBox.Yes | QMessageBox.No)
             if answer != QMessageBox.Yes:
                 event.ignore()

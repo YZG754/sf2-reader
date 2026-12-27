@@ -5,6 +5,8 @@ from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from ..i18n import tr
+
 INK = QColor("#26221d")
 MUTED = QColor("#8a8175")
 ACCENT = QColor("#b07d2b")       # 黄铜色
@@ -166,7 +168,7 @@ class WaveformWidget(QWidget):
         painter.drawRoundedRect(rect, 8, 8)
         if not self.data:
             painter.setPen(MUTED)
-            painter.drawText(rect, Qt.AlignCenter, "选择一个采样查看波形")
+            painter.drawText(rect, Qt.AlignCenter, tr("waveform_empty"))
             painter.end()
             return
         mid = rect.center().y()
@@ -186,7 +188,8 @@ class WaveformWidget(QWidget):
             painter.drawLine(rect.left() + 4 + x, int(mid - h),
                              rect.left() + 4 + x, int(mid + h))
         if self.loop and n:
-            for pos, label in ((self.loop[0], "循环始"), (self.loop[1], "循环终")):
+            for pos, label in ((self.loop[0], tr("loop_start")),
+                               (self.loop[1], tr("loop_end"))):
                 x = rect.left() + 4 + int(pos / n * width)
                 painter.setPen(QPen(QColor("#3f7d6b"), 1, Qt.DashLine))
                 painter.drawLine(x, rect.top() + 4, x, rect.bottom() - 4)
